@@ -2,65 +2,53 @@
 import os
 import time
 import threading
+import traceback
 
-from flask import (
-    Flask,
-    request,
-    redirect,
-    session,
-    url_for,
-    render_template_string,
-    jsonify,
-)
+from flask import Flask, request, redirect, session, render_template_string
+from werkzeug.security import check_password_hash
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-from playwright.sync_api import sync_playwright
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+CONTROL_USERNAME = os.getenv("CONTROL_USERNAME", "")
+CONTROL_PASSWORD = os.getenv("CONTROL_PASSWORD", "")
+FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "change-this-secret")
+
+SWECHA_PHONE = os.getenv("SWECHA_PHONE", "")
+SWECHA_PASSWORD = os.getenv("SWECHA_PASSWORD", "")
+
+BASE_URL = "https://corpus.swecha.org"
+TARGET_URL = BASE_URL + "/tools/audio-proofreading"
+
+RESTART_INTERVAL = 600  # 10 minutes
+
+
+# --------------------------------------------------
+# FLASK APP
+# --------------------------------------------------
 
 app = Flask(__name__)
+app.secret_key = FLASK_SECRET_KEY
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "")
-
-app.config.update(
-    SESSION_COOKIE_SECURE=True,
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-)
-
-CONTROL_USERNAME = os.environ.get("CONTROL_USERNAME", "")
-CONTROL_PASSWORD = os.environ.get("CONTROL_PASSWORD", "")
-
-SWECHA_URL = "https://corpus.swecha.org/tools/audio-proofreading"
-
-if not all([
-    app.secret_key,
-    CONTROL_USERNAME,
-    CONTROL_PASSWORD,
-]):
-    raise RuntimeError(
-        "Missing dashboard environment variables."
-    )
-
-# ==========================================
-# STATE
-# ==========================================
+state_lock = threading.Lock()
+worker_thread = None
+stop_event = threading.Event()
 
 state = {
     "running": False,
-    "message": "Stopped",
+    "message": "Ready. Sign in to the dashboard and press Start.",
+    "started_at": None,
+    "last_restart": None,
     "completed_batches": 0,
 }
 
-state_lock = threading.Lock()
-stop_event = threading.Event()
-worker_thread = None
 
-
-def update_state(**values):
+def update_state(**kwargs):
     with state_lock:
-        state.update(values)
+        state.update(kwargs)
 
 
 def get_state():
@@ -68,475 +56,437 @@ def get_state():
         return dict(state)
 
 
-def login_required():
-    return session.get("logged_in") is True
-
-
-# ==========================================
-# LOGIN PAGE INSPECTION
-# ==========================================
-
-def inspect_login_page(page):
-
-    print("\n========== LOGIN STRUCTURE INSPECTION ==========")
-
-    print("Page URL:", page.url)
-    print("Page title:", page.title())
-
-    # Inspect phone and password fields.
-    # Never read or print their values.
-
-    details = page.locator(
-        'input[type="tel"], input[type="password"]'
-    ).evaluate_all("""
-        elements => elements.map(el => {
-
-            let parents = [];
-            let node = el;
-
-            for (let i = 0; node && i < 6; i++) {
-
-                parents.push({
-                    tag: node.tagName,
-                    id: node.id,
-                    className: String(
-                        node.className || ""
-                    ).slice(0, 200),
-                    role: node.getAttribute("role")
-                });
-
-                node = node.parentElement;
-            }
-
-            return {
-                type: el.type,
-                placeholder: el.placeholder,
-                parents: parents
-            };
-        })
-    """)
-
-    print("\nFIELD STRUCTURE:")
-
-    for item in details:
-        print(item)
-
-    # Inspect buttons.
-
-    buttons = page.locator("button").evaluate_all("""
-        elements => elements.map((el, index) => ({
-            index: index,
-            text: (el.innerText || "").trim(),
-            type: el.type,
-            id: el.id,
-            className: String(
-                el.className || ""
-            ).slice(0, 200),
-            disabled: el.disabled,
-            formAttribute: el.getAttribute("form")
-        }))
-    """)
-
-    print("\nBUTTON STRUCTURE:")
-
-    for item in buttons:
-        print(item)
-
-    # Inspect form count.
-
-    form_count = page.locator("form").count()
-
-    print("\nFORM COUNT:", form_count)
-
-    # Inspect visible text without collecting input values.
-
-    visible_text = page.locator("body").inner_text()
-
-    print("\nPAGE TEXT (first 1500 characters):")
-    print(visible_text[:1500])
-
-    print("\n========== END INSPECTION ==========")
-
-    return {
-        "input_count": len(details),
-        "button_count": len(buttons),
-        "form_count": form_count,
-    }
-
-
-# ==========================================
-# CLOUD BROWSER WORKER
-# ==========================================
-
-def browser_worker():
-
-    update_state(
-        running=True,
-        message="Starting cloud browser..."
-    )
-
-    stop_event.clear()
-
-    try:
-
-        with sync_playwright() as playwright:
-
-            browser = playwright.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
-            )
-
-            try:
-
-                page = browser.new_page()
-
-                update_state(
-                    message="Opening Swecha staging website..."
-                )
-
-                page.goto(
-                    SWECHA_URL,
-                    wait_until="domcontentloaded",
-                    timeout=60000,
-                )
-
-                page.wait_for_timeout(3000)
-
-                # Staging-domain protection.
-
-                if "corpus.swecha.org" not in page.url:
-                    raise RuntimeError(
-                        "Unexpected redirect: " + page.url
-                    )
-
-                update_state(
-                    message="Inspecting login page structure..."
-                )
-
-                results = inspect_login_page(page)
-
-                update_state(
-                    running=False,
-                    message=(
-                        "Inspection complete. "
-                        f"Inputs: {results['input_count']}, "
-                        f"Buttons: {results['button_count']}, "
-                        f"Forms: {results['form_count']}. "
-                        "Check Railway logs."
-                    ),
-                )
-
-            finally:
-
-                browser.close()
-
-    except Exception as error:
-
-        print("BROWSER ERROR:", str(error))
-
-        update_state(
-            running=False,
-            message="Browser error: " + str(error)
-        )
-
-
-# ==========================================
+# --------------------------------------------------
 # DASHBOARD LOGIN
-# ==========================================
+# --------------------------------------------------
 
-@app.route("/login", methods=["GET", "POST"])
-def login():
+def dashboard_authenticated():
+    return session.get("authenticated") is True
+
+
+LOGIN_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Swecha Control Login</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body {
+            background: #101827;
+            color: white;
+            font-family: Arial, sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+        .box {
+            background: #1d293b;
+            padding: 30px;
+            border-radius: 14px;
+            width: 320px;
+        }
+        input, button {
+            box-sizing: border-box;
+            width: 100%;
+            padding: 12px;
+            margin-top: 12px;
+            border-radius: 7px;
+            border: 0;
+        }
+        button {
+            background: #2563eb;
+            color: white;
+            cursor: pointer;
+            font-weight: bold;
+        }
+        .error { color: #f87171; }
+    </style>
+</head>
+<body>
+<div class="box">
+    <h2>Swecha Control</h2>
+    <form method="POST">
+        <input name="username" placeholder="Dashboard username" required>
+        <input name="password" type="password"
+               placeholder="Dashboard password" required>
+        <button type="submit">Sign in</button>
+    </form>
+    {% if error %}
+        <p class="error">{{ error }}</p>
+    {% endif %}
+</div>
+</body>
+</html>
+"""
+
+
+DASHBOARD_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Swecha Agent Dashboard</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="refresh" content="3">
+    <style>
+        body {
+            background: #101827;
+            color: white;
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 25px;
+        }
+        .container {
+            max-width: 650px;
+            margin: auto;
+        }
+        .card {
+            background: #1d293b;
+            padding: 22px;
+            border-radius: 14px;
+            margin-top: 18px;
+        }
+        .status {
+            font-size: 23px;
+            font-weight: bold;
+        }
+        .message {
+            color: #cbd5e1;
+            overflow-wrap: anywhere;
+        }
+        button {
+            padding: 13px 22px;
+            border: 0;
+            border-radius: 8px;
+            color: white;
+            font-weight: bold;
+            cursor: pointer;
+            margin: 5px;
+        }
+        .start { background: #16a34a; }
+        .stop { background: #dc2626; }
+        .logout { background: #475569; }
+        a { color: #93c5fd; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>Swecha Agent</h1>
+
+    <div class="card">
+        <div class="status">{{ "RUNNING" if data.running else "STOPPED" }}</div>
+        <p class="message">{{ data.message }}</p>
+        <p>Completed batches: {{ data.completed_batches }}</p>
+        <p>Last browser restart: {{ data.last_restart or "Not yet restarted" }}</p>
+    </div>
+
+    <div class="card">
+        <form method="POST" action="/start" style="display:inline">
+            <button class="start">START</button>
+        </form>
+        <form method="POST" action="/stop" style="display:inline">
+            <button class="stop">STOP</button>
+        </form>
+        <form method="POST" action="/logout" style="display:inline">
+            <button class="logout">LOG OUT</button>
+        </form>
+    </div>
+
+    <div class="card">
+        <p>Staging site:</p>
+        <a href="{{ target_url }}" target="_blank">{{ target_url }}</a>
+    </div>
+</div>
+</body>
+</html>
+"""
+
+
+@app.route("/", methods=["GET", "POST"])
+def index():
+    if dashboard_authenticated():
+        return render_template_string(
+            DASHBOARD_HTML,
+            data=get_state(),
+            target_url=TARGET_URL
+        )
 
     error = ""
 
     if request.method == "POST":
-
         username = request.form.get("username", "")
         password = request.form.get("password", "")
 
         if (
             username == CONTROL_USERNAME
             and password == CONTROL_PASSWORD
+            and CONTROL_USERNAME
+            and CONTROL_PASSWORD
         ):
-
-            session.clear()
-            session["logged_in"] = True
-
-            return redirect(url_for("dashboard"))
+            session["authenticated"] = True
+            return redirect("/")
 
         error = "Incorrect dashboard login."
 
-    return render_template_string("""
-    <!DOCTYPE html>
-    <html>
-
-    <head>
-        <title>Swecha Cloud Login</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-    </head>
-
-    <body style="
-        font-family:Arial;
-        background:#f3f4f6;
-        padding:40px;
-    ">
-
-    <div style="
-        max-width:360px;
-        margin:auto;
-        background:white;
-        padding:30px;
-        border-radius:12px;
-    ">
-
-        <h2>Swecha Cloud Control</h2>
-
-        <form method="post">
-
-            <p>
-                <input
-                    name="username"
-                    placeholder="Dashboard username"
-                    required
-                    style="width:100%;padding:12px;box-sizing:border-box;"
-                >
-            </p>
-
-            <p>
-                <input
-                    name="password"
-                    type="password"
-                    placeholder="Dashboard password"
-                    required
-                    style="width:100%;padding:12px;box-sizing:border-box;"
-                >
-            </p>
-
-            <button style="padding:12px 24px;">
-                Login
-            </button>
-
-        </form>
-
-        <p style="color:red;">{{ error }}</p>
-
-    </div>
-
-    </body>
-    </html>
-    """, error=error)
+    return render_template_string(LOGIN_HTML, error=error)
 
 
-# ==========================================
-# LOGOUT
-# ==========================================
-
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
-
     session.clear()
-
-    return redirect(url_for("login"))
-
-
-# ==========================================
-# DASHBOARD
-# ==========================================
-
-@app.route("/")
-def dashboard():
-
-    if not login_required():
-        return redirect(url_for("login"))
-
-    current = get_state()
-
-    return render_template_string("""
-    <!DOCTYPE html>
-
-    <html>
-
-    <head>
-
-        <title>Swecha Cloud Control</title>
-
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-
-        <style>
-
-            body {
-                font-family: Arial;
-                background: #f3f4f6;
-                padding: 30px;
-            }
-
-            .container {
-                max-width: 550px;
-                margin: 40px auto;
-                background: white;
-                padding: 35px;
-                border-radius: 16px;
-                text-align: center;
-                box-shadow: 0 4px 18px #0001;
-            }
-
-            button {
-                padding: 18px 40px;
-                border: none;
-                border-radius: 10px;
-                color: white;
-                font-size: 18px;
-                cursor: pointer;
-                margin: 10px;
-            }
-
-            .start {
-                background: #16834a;
-            }
-
-            .stop {
-                background: #d93636;
-            }
-
-        </style>
-
-    </head>
-
-    <body>
-
-    <div class="container">
-
-        <h1>Swecha Cloud Control</h1>
-
-        <h2 id="running">
-            {{ "RUNNING" if current.running else "STOPPED" }}
-        </h2>
-
-        <p id="message">{{ current.message }}</p>
-
-        <p>
-            Completed batches:
-            <span id="batches">{{ current.completed_batches }}</span>
-        </p>
-
-        <form action="/start" method="post">
-            <button class="start">START</button>
-        </form>
-
-        <form action="/stop" method="post">
-            <button class="stop">STOP</button>
-        </form>
-
-        <p><a href="/logout">Logout</a></p>
-
-    </div>
-
-    <script>
-
-        async function refreshStatus() {
-
-            try {
-
-                const response = await fetch("/status");
-
-                if (!response.ok) return;
-
-                const data = await response.json();
-
-                document.getElementById("running").innerText =
-                    data.running ? "RUNNING" : "STOPPED";
-
-                document.getElementById("message").innerText =
-                    data.message;
-
-                document.getElementById("batches").innerText =
-                    data.completed_batches;
-
-            } catch (error) {
-
-                console.log("Status refresh failed");
-
-            }
-        }
-
-        setInterval(refreshStatus, 3000);
-
-    </script>
-
-    </body>
-    </html>
-    """, current=current)
+    return redirect("/")
 
 
-# ==========================================
-# START
-# ==========================================
+# --------------------------------------------------
+# SWECHA LOGIN
+# --------------------------------------------------
+
+def sign_in(page):
+    if not SWECHA_PHONE or not SWECHA_PASSWORD:
+        raise RuntimeError("Swecha credentials are missing from Railway variables.")
+
+    phone = page.locator(
+        'input[placeholder="Enter 10-digit phone number"]'
+    )
+
+    password = page.locator(
+        'input[placeholder="Enter your password"]'
+    )
+
+    if phone.count() != 1 or password.count() != 1:
+        raise RuntimeError("Could not uniquely identify the Swecha login fields.")
+
+    phone.fill(SWECHA_PHONE.strip())
+    password.fill(SWECHA_PASSWORD)
+
+    page.wait_for_timeout(1000)
+
+    login_buttons = page.locator('button[type="submit"]').filter(
+        has_text="Login"
+    )
+
+    enabled_button = None
+
+    for i in range(login_buttons.count()):
+        candidate = login_buttons.nth(i)
+
+        if candidate.is_visible() and candidate.is_enabled():
+            enabled_button = candidate
+
+    if enabled_button is None:
+        raise RuntimeError("No enabled Login button found after entering credentials.")
+
+    update_state(message="Submitting Swecha staging login...")
+
+    enabled_button.click()
+
+    try:
+        page.wait_for_function(
+            """() => {
+                const password = document.querySelector(
+                    'input[placeholder="Enter your password"]'
+                );
+                return !password || password.offsetParent === null;
+            }""",
+            timeout=15000
+        )
+    except PlaywrightTimeoutError:
+        pass
+
+    page.wait_for_timeout(2000)
+
+    if "corpus.swecha.org" not in page.url:
+        raise RuntimeError("Unexpected redirect after Swecha login.")
+
+    password_still_visible = (
+        page.locator('input[placeholder="Enter your password"]').count() > 0
+        and page.locator('input[placeholder="Enter your password"]').first.is_visible()
+    )
+
+    if password_still_visible:
+        raise RuntimeError(
+            "Login form is still visible. Check the staging login response."
+        )
+
+    update_state(message="Swecha login appears successful.")
+
+
+# --------------------------------------------------
+# BROWSER SESSION
+# --------------------------------------------------
+
+def run_browser_session(playwright):
+    browser = playwright.chromium.launch(
+        headless=True,
+        args=["--no-sandbox"]
+    )
+
+    context = browser.new_context()
+    page = context.new_page()
+
+    try:
+        update_state(message="Opening Swecha staging site...")
+
+        page.goto(
+            TARGET_URL,
+            wait_until="domcontentloaded",
+            timeout=60000
+        )
+
+        if "corpus.swecha.org" not in page.url:
+            raise RuntimeError("Unexpected website host. Stopping for safety.")
+
+        if "/login" in page.url:
+            sign_in(page)
+
+        update_state(message="Opening audio proofreading page...")
+
+        page.goto(
+            TARGET_URL,
+            wait_until="domcontentloaded",
+            timeout=60000
+        )
+
+        if "corpus.swecha.org" not in page.url:
+            raise RuntimeError("Unexpected redirect. Stopping for safety.")
+
+        if "/login" in page.url:
+            raise RuntimeError("Session is not authenticated.")
+
+        update_state(
+            running=True,
+            message="Browser is ready on the staging proofreading page."
+        )
+
+        # Keep the browser session alive until stop or restart.
+        while not stop_event.is_set():
+            page.wait_for_timeout(1000)
+
+            if "corpus.swecha.org" not in page.url:
+                raise RuntimeError("Browser navigated outside the allowed staging host.")
+
+        return
+
+    finally:
+        try:
+            context.close()
+        except Exception:
+            pass
+
+        try:
+            browser.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------
+# BACKGROUND WORKER
+# --------------------------------------------------
+
+def browser_worker():
+    update_state(
+        running=True,
+        message="Starting browser...",
+        started_at=time.strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    try:
+        with sync_playwright() as playwright:
+            while not stop_event.is_set():
+
+                update_state(message="Starting a new browser session...")
+
+                try:
+                    run_browser_session(playwright)
+
+                except Exception as exc:
+                    update_state(
+                        running=False,
+                        message=f"Browser error: {str(exc)}"
+                    )
+                    break
+
+                if stop_event.is_set():
+                    break
+
+                update_state(
+                    last_restart=time.strftime("%Y-%m-%d %H:%M:%S"),
+                    message="Restarting browser after 10-minute session."
+                )
+
+                # Wait before restarting; stop can interrupt this wait.
+                if stop_event.wait(RESTART_INTERVAL):
+                    break
+
+    except Exception as exc:
+        update_state(
+            running=False,
+            message=f"Worker error: {str(exc)}"
+        )
+
+    finally:
+        update_state(running=False)
+
+
+# --------------------------------------------------
+# START / STOP
+# --------------------------------------------------
 
 @app.route("/start", methods=["POST"])
 def start():
-
     global worker_thread
 
-    if not login_required():
-        return redirect(url_for("login"))
+    if not dashboard_authenticated():
+        return redirect("/")
 
-    if worker_thread is None or not worker_thread.is_alive():
+    if worker_thread and worker_thread.is_alive():
+        update_state(message="Browser is already running.")
+        return redirect("/")
 
-        stop_event.clear()
+    if not SWECHA_PHONE or not SWECHA_PASSWORD:
+        update_state(message="Set SWECHA_PHONE and SWECHA_PASSWORD in Railway.")
+        return redirect("/")
 
-        worker_thread = threading.Thread(
-            target=browser_worker,
-            daemon=True,
-        )
+    stop_event.clear()
 
-        worker_thread.start()
+    worker_thread = threading.Thread(
+        target=browser_worker,
+        daemon=True
+    )
 
-    return redirect(url_for("dashboard"))
+    worker_thread.start()
 
+    update_state(message="Browser startup requested.")
+    return redirect("/")
 
-# ==========================================
-# STOP
-# ==========================================
 
 @app.route("/stop", methods=["POST"])
 def stop():
-
-    if not login_required():
-        return redirect(url_for("login"))
+    if not dashboard_authenticated():
+        return redirect("/")
 
     stop_event.set()
 
     update_state(
         running=False,
-        message="Stop requested."
+        message="Stop requested. Browser is shutting down."
     )
 
-    return redirect(url_for("dashboard"))
+    return redirect("/")
 
 
-# ==========================================
-# STATUS
-# ==========================================
-
-@app.route("/status")
-def status():
-
-    if not login_required():
-        return jsonify({"error": "Unauthorized"}), 401
-
-    return jsonify(get_state())
+@app.route("/health")
+def health():
+    return {"status": "ok"}
 
 
-# ==========================================
-# APPLICATION START
-# ==========================================
+# --------------------------------------------------
+# GUNICORN ENTRY POINT
+# --------------------------------------------------
 
 if __name__ == "__main__":
-
     app.run(
         host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
+        port=int(os.getenv("PORT", "5000"))
     )
