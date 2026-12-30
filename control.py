@@ -1,154 +1,198 @@
-
 import os
-import threading
+import re
 import time
-from functools import wraps
+import threading
 
-from flask import (
-    Flask, jsonify, render_template_string,
-    request, session, redirect, url_for
-)
+from flask import Flask, request, redirect, session, url_for, render_template_string
 from playwright.sync_api import sync_playwright
 
 app = Flask(__name__)
 
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "")
+app.config.update(
+    SESSION_COOKIE_SECURE=True,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+)
 
 CONTROL_USERNAME = os.environ.get("CONTROL_USERNAME", "")
 CONTROL_PASSWORD = os.environ.get("CONTROL_PASSWORD", "")
 
+SWECHA_PHONE = os.environ.get("SWECHA_PHONE", "")
+SWECHA_PASSWORD = os.environ.get("SWECHA_PASSWORD", "")
+
+SWECHA_URL = "https://corpus.swecha.org/tools/audio-proofreading"
+RESTART_SECONDS = 600
+
 if not app.secret_key or not CONTROL_USERNAME or not CONTROL_PASSWORD:
-    raise RuntimeError(
-        "Set FLASK_SECRET_KEY, CONTROL_USERNAME and CONTROL_PASSWORD "
-        "in Railway Variables before starting."
-    )
+    raise RuntimeError("Set FLASK_SECRET_KEY, CONTROL_USERNAME and CONTROL_PASSWORD in Railway Variables.")
 
-URL = "https://corpus.swecha.org/tools/audio-proofreading"
-RESTART_EVERY = 600
-
-stop_event = threading.Event()
-worker_thread = None
-lock = threading.Lock()
-
-status = {
+state = {
     "running": False,
     "message": "Stopped",
-    "batches": 0
+    "completed_batches": 0,
 }
 
-LOGIN_HTML = """
-<h2>Swecha Dashboard Login</h2>
-<form method="post">
-    <input name="username" placeholder="Username" required>
-    <br><br>
-    <input name="password" type="password"
-           placeholder="Password" required>
-    <br><br>
-    <button type="submit">Login</button>
-    {% if error %}<p style="color:red">{{ error }}</p>{% endif %}
-</form>
-"""
-
-DASHBOARD_HTML = """
-<!DOCTYPE html>
-<html>
-<head>
-<title>Swecha Cloud Control</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-body {
-    font-family: Arial;
-    background: #f2f4f8;
-    text-align: center;
-    padding: 40px 15px;
-}
-.panel {
-    background: white;
-    padding: 30px;
-    border-radius: 15px;
-    max-width: 420px;
-    margin: auto;
-    box-shadow: 0 3px 15px #ccc;
-}
-button {
-    padding: 15px 35px;
-    margin: 12px;
-    border: none;
-    border-radius: 8px;
-    color: white;
-    font-size: 18px;
-    cursor: pointer;
-}
-.start { background: #168447; }
-.stop { background: #d93636; }
-</style>
-</head>
-<body>
-<div class="panel">
-<h2>Swecha Cloud Control</h2>
-<h3 id="state">Loading...</h3>
-<p id="message"></p>
-<p id="batches"></p>
-<button class="start" onclick="control('start')">START</button>
-<button class="stop" onclick="control('stop')">STOP</button>
-<br><a href="/logout">Logout</a>
-</div>
-<script>
-async function control(action) {
-    await fetch('/' + action, {method: 'POST'});
-    update();
-}
-async function update() {
-    const response = await fetch('/status');
-    if (response.status === 401) {
-        location.href = '/login';
-        return;
-    }
-    const data = await response.json();
-    document.getElementById('state').innerText =
-        data.running ? 'RUNNING' : 'STOPPED';
-    document.getElementById('message').innerText = data.message;
-    document.getElementById('batches').innerText =
-        'Completed batches: ' + data.batches;
-}
-setInterval(update, 2000);
-update();
-</script>
-</body>
-</html>
-"""
+state_lock = threading.Lock()
+stop_event = threading.Event()
+worker_thread = None
 
 
-def login_required(function):
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        if not session.get("logged_in"):
-            if request.path == "/status":
-                return jsonify({"error": "Login required"}), 401
-            return redirect(url_for("login"))
-        return function(*args, **kwargs)
-    return wrapper
+def update_state(**values):
+    with state_lock:
+        state.update(values)
+
+
+def find_visible_input(page, selectors):
+    """Return the first visible input matching one of the selectors."""
+    for selector in selectors:
+        locator = page.locator(selector).first
+        try:
+            if locator.is_visible(timeout=1500):
+                return locator
+        except Exception:
+            pass
+    return None
+
+
+def sign_in(page):
+    if not SWECHA_PHONE or not SWECHA_PASSWORD:
+        raise RuntimeError("SWECHA_PHONE or SWECHA_PASSWORD is missing from Railway Variables.")
+
+    phone_input = find_visible_input(page, [
+        'input[type="tel"]',
+        'input[autocomplete="tel"]',
+        'input[name*="phone" i]',
+        'input[id*="phone" i]',
+        'input[placeholder*="phone" i]',
+        'input[type="text"]',
+    ])
+
+    password_input = find_visible_input(page, [
+        'input[type="password"]',
+    ])
+
+    if phone_input is None or password_input is None:
+        raise RuntimeError("Could not identify the phone and password fields on the staging login page.")
+
+    phone_input.fill(SWECHA_PHONE.strip())
+    password_input.fill(SWECHA_PASSWORD)
+
+    login_button = page.get_by_role(
+        "button",
+        name=re.compile(r"log\s*in|login|sign\s*in", re.IGNORECASE)
+    ).first
+
+    try:
+        if login_button.is_visible(timeout=2000):
+            login_button.click()
+        else:
+            raise RuntimeError("Login button not found.")
+    except Exception:
+        submit_button = page.locator('button[type="submit"], input[type="submit"]').first
+        if submit_button.is_visible(timeout=2000):
+            submit_button.click()
+        else:
+            raise RuntimeError("Could not find the Login button.")
+
+    page.wait_for_timeout(5000)
+
+    # A visible password field usually means the login form is still present.
+    remaining_password = page.locator('input[type="password"]').first
+    try:
+        if remaining_password.is_visible(timeout=1000):
+            raise RuntimeError(
+                "The login form is still visible. Check the credentials or login-page selectors."
+            )
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+
+def browser_worker():
+    update_state(running=True, message="Starting cloud browser...")
+    stop_event.clear()
+
+    try:
+        while not stop_event.is_set():
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+
+                try:
+                    page = browser.new_page()
+                    update_state(message="Opening the isolated Swecha staging site...")
+                    page.goto(SWECHA_URL, wait_until="domcontentloaded", timeout=60000)
+
+                    update_state(message="Signing in to the staging site...")
+                    sign_in(page)
+
+                    update_state(
+                        running=True,
+                        message="Signed in. Cloud browser is open for human review."
+                    )
+
+                    # Keep the browser open; restart it every 10 minutes.
+                    end_time = time.time() + RESTART_SECONDS
+                    while time.time() < end_time and not stop_event.is_set():
+                        time.sleep(1)
+
+                finally:
+                    browser.close()
+
+            if not stop_event.is_set():
+                update_state(message="Restarting cloud browser...")
+
+        update_state(running=False, message="Stopped.")
+
+    except Exception as error:
+        # Do not log or display credentials.
+        update_state(
+            running=False,
+            message=f"Browser stopped: {str(error)}"
+        )
+
+
+def login_required():
+    return session.get("logged_in") is True
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    error = None
+    error = ""
 
     if request.method == "POST":
         username = request.form.get("username", "")
         password = request.form.get("password", "")
 
-        if (
-            username == CONTROL_USERNAME
-            and password == CONTROL_PASSWORD
-        ):
-            session.clear()
+        if username == CONTROL_USERNAME and password == CONTROL_PASSWORD:
             session["logged_in"] = True
-            return redirect(url_for("home"))
+            return redirect(url_for("dashboard"))
 
-        error = "Incorrect username or password"
+        error = "Incorrect dashboard username or password."
 
-    return render_template_string(LOGIN_HTML, error=error)
+    return render_template_string("""
+    <!doctype html>
+    <html>
+    <head><title>Swecha Cloud Control Login</title></head>
+    <body style="font-family:Arial;background:#f3f4f6;padding:50px;">
+      <div style="max-width:360px;margin:auto;background:white;padding:30px;border-radius:12px;">
+        <h2>Swecha Cloud Control</h2>
+        <form method="post">
+          <p><input name="username" placeholder="Dashboard username" required
+             style="width:100%;padding:12px;box-sizing:border-box;"></p>
+          <p><input name="password" type="password" placeholder="Dashboard password" required
+             style="width:100%;padding:12px;box-sizing:border-box;"></p>
+          <button style="padding:12px 24px;">Login</button>
+        </form>
+        <p style="color:red;">{{ error }}</p>
+      </div>
+    </body>
+    </html>
+    """, error=error)
 
 
 @app.route("/logout")
@@ -158,110 +202,75 @@ def logout():
 
 
 @app.route("/")
-@login_required
-def home():
-    return render_template_string(DASHBOARD_HTML)
+def dashboard():
+    if not login_required():
+        return redirect(url_for("login"))
 
+    with state_lock:
+        current = dict(state)
 
-def update_status(message):
-    with lock:
-        status["message"] = message
-
-
-def automation_worker():
-    browser = None
-    context = None
-
-    try:
-        with sync_playwright() as p:
-            while not stop_event.is_set():
-                update_status("Starting cloud browser...")
-
-                browser = p.chromium.launch(headless=True)
-                context = browser.new_context()
-                page = context.new_page()
-
-                page.goto(
-                    URL,
-                    wait_until="domcontentloaded",
-                    timeout=60000
-                )
-
-                session_started = time.time()
-                update_status(
-                    "Browser ready. Waiting for authorized manual review."
-                )
-
-                while not stop_event.is_set():
-                    if time.time() - session_started >= RESTART_EVERY:
-                        update_status("Restarting browser session...")
-                        break
-                    page.wait_for_timeout(1000)
-
-                context.close()
-                browser.close()
-                context = None
-                browser = None
-
-    except Exception as error:
-        update_status(f"Worker error: {error}")
-
-    finally:
-        try:
-            if context:
-                context.close()
-            if browser:
-                browser.close()
-        except Exception:
-            pass
-
-        with lock:
-            status["running"] = False
-            if stop_event.is_set():
-                status["message"] = "Stopped by user"
+    return render_template_string("""
+    <!doctype html>
+    <html>
+    <head>
+      <title>Swecha Cloud Control</title>
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+    </head>
+    <body style="font-family:Arial;background:#f3f4f6;padding:30px;">
+      <div style="max-width:540px;margin:30px auto;background:white;padding:30px;
+                  border-radius:16px;text-align:center;box-shadow:0 4px 18px #0001;">
+        <h1>Swecha Cloud Control</h1>
+        <h2>{{ "RUNNING" if current.running else "STOPPED" }}</h2>
+        <p>{{ current.message }}</p>
+        <p>Completed batches: {{ current.completed_batches }}</p>
+        <form action="/start" method="post" style="display:inline-block;margin:12px;">
+          <button style="background:#16834a;color:white;padding:18px 35px;border:0;
+                         border-radius:10px;font-size:18px;">START</button>
+        </form>
+        <form action="/stop" method="post" style="display:inline-block;margin:12px;">
+          <button style="background:#d93636;color:white;padding:18px 35px;border:0;
+                         border-radius:10px;font-size:18px;">STOP</button>
+        </form>
+        <p><a href="/logout">Logout</a></p>
+      </div>
+    </body>
+    </html>
+    """, current=current)
 
 
 @app.route("/start", methods=["POST"])
-@login_required
 def start():
     global worker_thread
 
-    with lock:
-        if status["running"]:
-            return jsonify({"message": "Already running"})
+    if not login_required():
+        return redirect(url_for("login"))
 
+    if worker_thread is None or not worker_thread.is_alive():
         stop_event.clear()
-        status["running"] = True
-        status["message"] = "Starting cloud worker..."
-        status["batches"] = 0
-
-        worker_thread = threading.Thread(
-            target=automation_worker,
-            daemon=True
-        )
+        worker_thread = threading.Thread(target=browser_worker, daemon=True)
         worker_thread.start()
 
-    return jsonify({"message": "Started"})
+    return redirect(url_for("dashboard"))
 
 
 @app.route("/stop", methods=["POST"])
-@login_required
 def stop():
+    if not login_required():
+        return redirect(url_for("login"))
+
     stop_event.set()
-    update_status("Stopping cloud worker...")
-    return jsonify({"message": "Stop requested"})
+    update_state(running=False, message="Stopping cloud browser...")
+    return redirect(url_for("dashboard"))
 
 
 @app.route("/status")
-@login_required
-def get_status():
-    with lock:
-        return jsonify(status)
+def status():
+    if not login_required():
+        return redirect(url_for("login"))
+
+    with state_lock:
+        return dict(state)
 
 
 if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
-        debug=False
-    )
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
