@@ -3,11 +3,13 @@ import os
 import time
 import threading
 from datetime import datetime
+from urllib.parse import urlparse
 
 from flask import (
     Flask, request, redirect, session,
     render_template_string
 )
+
 from playwright.sync_api import (
     sync_playwright,
     TimeoutError as PlaywrightTimeoutError
@@ -20,7 +22,7 @@ from playwright.sync_api import (
 
 CONTROL_USERNAME = os.getenv("CONTROL_USERNAME", "")
 CONTROL_PASSWORD = os.getenv("CONTROL_PASSWORD", "")
-FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "change-this-secret")
+FLASK_SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "")
 
 SWECHA_PHONE = os.getenv("SWECHA_PHONE", "")
 SWECHA_PASSWORD = os.getenv("SWECHA_PASSWORD", "")
@@ -29,9 +31,12 @@ BASE_URL = "https://corpus.swecha.org"
 TARGET_URL = BASE_URL + "/tools/audio-proofreading"
 
 RESTART_INTERVAL = 600
-INITIAL_LOAD_TIMEOUT = 10
-NEXT_BATCH_LOAD_TIMEOUT = 8
+INITIAL_LOAD_TIMEOUT = 30
 POLL_INTERVAL = 1
+
+EXPECTED_RECORDS = 5
+
+ALLOWED_HOST = "corpus.swecha.org"
 
 
 # ==================================================
@@ -39,6 +44,10 @@ POLL_INTERVAL = 1
 # ==================================================
 
 app = Flask(__name__)
+
+if not FLASK_SECRET_KEY:
+    raise RuntimeError("FLASK_SECRET_KEY is missing.")
+
 app.secret_key = FLASK_SECRET_KEY
 
 state_lock = threading.Lock()
@@ -70,8 +79,20 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def check_host(url):
+    parsed = urlparse(url)
+
+    if parsed.scheme != "https":
+        raise RuntimeError("Only HTTPS staging navigation is allowed.")
+
+    if parsed.hostname != ALLOWED_HOST:
+        raise RuntimeError(
+            "Blocked navigation outside corpus.swecha.org."
+        )
+
+
 # ==================================================
-# DASHBOARD LOGIN
+# DASHBOARD
 # ==================================================
 
 def authenticated():
@@ -86,19 +107,34 @@ LOGIN_HTML = """
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body {
-    background:#101827;color:white;font-family:Arial;
-    display:flex;justify-content:center;align-items:center;
-    min-height:100vh;margin:0;
+    background:#101827;
+    color:white;
+    font-family:Arial;
+    display:flex;
+    justify-content:center;
+    align-items:center;
+    min-height:100vh;
+    margin:0;
 }
 .box {
-    background:#1d293b;padding:30px;border-radius:14px;
+    background:#1d293b;
+    padding:30px;
+    border-radius:14px;
     width:320px;
 }
 input,button {
-    width:100%;box-sizing:border-box;padding:13px;
-    margin-top:12px;border:0;border-radius:7px;
+    width:100%;
+    box-sizing:border-box;
+    padding:13px;
+    margin-top:12px;
+    border:0;
+    border-radius:7px;
 }
-button {background:#2563eb;color:white;font-weight:bold;}
+button {
+    background:#2563eb;
+    color:white;
+    font-weight:bold;
+}
 .error {color:#f87171;}
 </style>
 </head>
@@ -127,19 +163,38 @@ DASHBOARD_HTML = """
 <meta http-equiv="refresh" content="3">
 <style>
 body {
-    background:#101827;color:white;font-family:Arial;
-    margin:0;padding:24px;
+    background:#101827;
+    color:white;
+    font-family:Arial;
+    margin:0;
+    padding:24px;
 }
-.container {max-width:650px;margin:auto;}
+.container {
+    max-width:650px;
+    margin:auto;
+}
 .card {
-    background:#1d293b;padding:22px;
-    border-radius:13px;margin-top:18px;
+    background:#1d293b;
+    padding:22px;
+    border-radius:13px;
+    margin-top:18px;
 }
-.status {font-size:23px;font-weight:bold;}
-.message {color:#cbd5e1;overflow-wrap:anywhere;}
+.status {
+    font-size:23px;
+    font-weight:bold;
+}
+.message {
+    color:#cbd5e1;
+    overflow-wrap:anywhere;
+}
 button {
-    padding:13px 22px;border:0;border-radius:8px;
-    color:white;font-weight:bold;cursor:pointer;margin:5px;
+    padding:13px 22px;
+    border:0;
+    border-radius:8px;
+    color:white;
+    font-weight:bold;
+    cursor:pointer;
+    margin:5px;
 }
 .start {background:#16a34a;}
 .stop {background:#dc2626;}
@@ -162,8 +217,8 @@ a {color:#93c5fd;}
 </div>
 
 <div class="card">
-<h3>Audio record detection</h3>
-<p>Records detected:
+<h3>Question detection</h3>
+<p>Yes/No controls:
 <strong>{{ data.records_detected }} / 5</strong></p>
 <p>Status:
 <strong class="{{ 'good' if data.records_detected == 5 else 'wait' }}">
@@ -193,7 +248,7 @@ a {color:#93c5fd;}
 </div>
 
 <div class="card">
-<p>Staging page:</p>
+<p>Authorized staging page:</p>
 <a href="{{ target_url }}" target="_blank">{{ target_url }}</a>
 </div>
 
@@ -216,6 +271,7 @@ def index():
     error = ""
 
     if request.method == "POST":
+
         username = request.form.get("username", "")
         password = request.form.get("password", "")
 
@@ -230,7 +286,10 @@ def index():
 
         error = "Incorrect dashboard login."
 
-    return render_template_string(LOGIN_HTML, error=error)
+    return render_template_string(
+        LOGIN_HTML,
+        error=error
+    )
 
 
 @app.route("/logout", methods=["POST"])
@@ -246,7 +305,9 @@ def logout():
 def sign_in(page):
 
     if not SWECHA_PHONE or not SWECHA_PASSWORD:
-        raise RuntimeError("Swecha credentials missing in Railway variables.")
+        raise RuntimeError(
+            "Swecha credentials missing in Railway variables."
+        )
 
     phone = page.locator(
         'input[placeholder="Enter 10-digit phone number"]'
@@ -262,142 +323,129 @@ def sign_in(page):
     phone.fill(SWECHA_PHONE.strip())
     password.fill(SWECHA_PASSWORD)
 
-    page.wait_for_timeout(1000)
-
     buttons = page.locator('button[type="submit"]').filter(
         has_text="Login"
     )
 
-    enabled_button = None
+    login_button = None
 
     for i in range(buttons.count()):
         candidate = buttons.nth(i)
 
         if candidate.is_visible() and candidate.is_enabled():
-            enabled_button = candidate
+            login_button = candidate
+            break
 
-    if enabled_button is None:
+    if login_button is None:
         raise RuntimeError("Enabled Login button not found.")
 
-    update_state(message="Submitting Swecha staging login...")
+    update_state(message="Submitting staging login...")
 
-    enabled_button.click()
+    login_button.click()
+
     page.wait_for_timeout(4000)
 
-    if "corpus.swecha.org" not in page.url:
-        raise RuntimeError("Unexpected redirect after login.")
+    check_host(page.url)
 
     if page.locator(
         'input[placeholder="Enter your password"]'
-    ).is_visible():
+    ).count() > 0:
         raise RuntimeError("Login form is still visible.")
 
-    update_state(message="Swecha login appears successful.")
+    update_state(message="Staging login appears successful.")
 
 
 # ==================================================
-# RECORD DETECTION
+# YES / NO CONTROL DETECTION
 # ==================================================
 
-def detect_records(page):
+def detect_questions(page):
+
     """
-    Detect visible audio elements and likely record containers.
-    This is a diagnostic detector, not a submission mechanism.
+    Diagnostic only.
+
+    Counts visible Yes and No buttons.
+    It does not choose answers or submit results.
     """
 
-    audio_count = page.locator("audio").count()
+    yes_buttons = page.get_by_role(
+        "button",
+        name="Yes",
+        exact=False
+    )
 
-    visible_audio = 0
+    no_buttons = page.get_by_role(
+        "button",
+        name="No",
+        exact=False
+    )
 
-    for i in range(audio_count):
+    yes_count = 0
+    no_count = 0
+
+    for i in range(yes_buttons.count()):
         try:
-            if page.locator("audio").nth(i).is_visible():
-                visible_audio += 1
+            if yes_buttons.nth(i).is_visible():
+                yes_count += 1
         except Exception:
             pass
 
-    # Check common audio source elements.
-    source_count = page.locator("audio source").count()
+    for i in range(no_buttons.count()):
+        try:
+            if no_buttons.nth(i).is_visible():
+                no_count += 1
+        except Exception:
+            pass
 
-    # Count visible audio-related buttons as supporting evidence.
-    play_buttons = page.locator(
-        'button[aria-label*="play" i], '
-        'button[title*="play" i]'
-    ).count()
-
-    # Do not assume audio count equals record count.
-    # Return the best direct signal available.
-    detected = max(visible_audio, source_count)
-
-    return min(detected, 5), {
-        "audio_elements": visible_audio,
-        "audio_sources": source_count,
-        "play_buttons": play_buttons,
-    }
+    return min(yes_count, no_count, EXPECTED_RECORDS)
 
 
-def wait_for_records(page, timeout_seconds, phase):
+def wait_for_questions(page, timeout_seconds):
+
+    start_time = time.time()
 
     update_state(
         records_detected=0,
-        records_status="Loading records...",
-        message=f"{phase}: waiting for audio records..."
+        records_status="Waiting for questions",
+        message="Waiting for five Yes/No questions..."
     )
-
-    start_time = time.time()
-    best_count = 0
 
     while time.time() - start_time < timeout_seconds:
 
         if stop_event.is_set():
-            return 0
+            return False
 
-        count, details = detect_records(page)
+        check_host(page.url)
 
-        best_count = max(best_count, count)
+        count = detect_questions(page)
 
         update_state(
             records_detected=count,
             records_status=(
-                "All five audio elements detected"
-                if count >= 5
-                else f"Loading... {count}/5 detected"
+                "Five questions detected"
+                if count == EXPECTED_RECORDS
+                else f"Waiting... {count}/5"
             ),
             last_check=now(),
             message=(
-                f"{phase}: checking audio records. "
-                f"Audio elements: {details['audio_elements']}, "
-                f"sources: {details['audio_sources']}."
+                "Question controls detected. "
+                "Awaiting a validated answer source."
+                if count == EXPECTED_RECORDS
+                else "Waiting for all five question controls."
             )
         )
 
-        if count >= 5:
-            update_state(
-                records_status="Five audio elements detected",
-                message="Five audio elements detected. Ready for human review."
-            )
-            return count
+        if count == EXPECTED_RECORDS:
+            return True
 
         page.wait_for_timeout(POLL_INTERVAL * 1000)
 
-    if best_count == 0:
-        update_state(
-            records_status="No audio elements detected",
-            message=(
-                "No audio elements detected yet. "
-                "The page may use a different audio player structure."
-            )
-        )
-    else:
-        update_state(
-            records_status=f"Partial detection: {best_count}/5",
-            message=(
-                f"Detected {best_count} audio elements. "
-                "The page may still be loading or use a different structure."
-            )
-        )
+    update_state(
+        records_status="Question detection timed out",
+        message="Could not detect all five Yes/No questions."
+    )
 
-    return best_count
+    return False
 
 
 # ==================================================
@@ -416,7 +464,7 @@ def run_browser_session(playwright):
 
     try:
 
-        update_state(message="Opening Swecha staging page...")
+        update_state(message="Opening staging page...")
 
         page.goto(
             TARGET_URL,
@@ -424,55 +472,57 @@ def run_browser_session(playwright):
             timeout=60000
         )
 
-        if "corpus.swecha.org" not in page.url:
-            raise RuntimeError("Unexpected website host.")
+        check_host(page.url)
 
         if "/login" in page.url:
             sign_in(page)
 
-        update_state(message="Opening audio proofreading page...")
-
         page.goto(
             TARGET_URL,
             wait_until="domcontentloaded",
             timeout=60000
         )
 
-        if "corpus.swecha.org" not in page.url:
-            raise RuntimeError("Unexpected website redirect.")
+        check_host(page.url)
 
         if "/login" in page.url:
-            raise RuntimeError("Swecha session is not authenticated.")
-
-        # Allow the SPA and audio records to finish loading.
-        wait_for_records(
-            page,
-            INITIAL_LOAD_TIMEOUT,
-            "Initial page load"
-        )
+            raise RuntimeError("Staging session is not authenticated.")
 
         update_state(
-            running=True,
-            message="Browser is ready. Waiting for human review."
+            message="Audio proofreading page opened."
         )
-
-        # Keep the page open and monitor it.
-        session_start = time.time()
 
         while not stop_event.is_set():
 
-            if time.time() - session_start >= RESTART_INTERVAL:
+            loaded = wait_for_questions(
+                page,
+                INITIAL_LOAD_TIMEOUT
+            )
+
+            if loaded:
+
                 update_state(
-                    message="10-minute session completed. Restarting browser."
+                    message=(
+                        "Five questions are ready. "
+                        "No answers have been selected or submitted."
+                    )
                 )
+
+                # Safe stopping point:
+                # answer decisions require a validated source.
+                while not stop_event.is_set():
+
+                    check_host(page.url)
+
+                    if detect_questions(page) != EXPECTED_RECORDS:
+                        break
+
+                    page.wait_for_timeout(1000)
+
+            if time.time() - session_start >= RESTART_INTERVAL:
                 break
 
-            if "corpus.swecha.org" not in page.url:
-                raise RuntimeError("Browser navigated outside staging host.")
-
             page.wait_for_timeout(1000)
-
-        return
 
     finally:
 
@@ -497,7 +547,7 @@ def browser_worker():
         running=True,
         message="Starting browser...",
         records_detected=0,
-        records_status="Waiting",
+        records_status="Waiting"
     )
 
     try:
@@ -506,17 +556,9 @@ def browser_worker():
 
             while not stop_event.is_set():
 
-                try:
+                session_start = time.time()
 
-                    run_browser_session(playwright)
-
-                except Exception as exc:
-
-                    update_state(
-                        running=False,
-                        message=f"Browser error: {str(exc)}"
-                    )
-                    return
+                run_browser_session(playwright)
 
                 if stop_event.is_set():
                     break
@@ -524,15 +566,14 @@ def browser_worker():
                 update_state(
                     last_restart=now(),
                     records_detected=0,
-                    records_status="Waiting for restarted browser",
+                    records_status="Restarting",
                     message="Restarting browser session..."
                 )
 
     except Exception as exc:
 
         update_state(
-            running=False,
-            message=f"Worker error: {str(exc)}"
+            message=f"Browser error: {str(exc)}"
         )
 
     finally:
@@ -565,7 +606,7 @@ def start():
 
     if not SWECHA_PHONE or not SWECHA_PASSWORD:
         update_state(
-            message="Set SWECHA_PHONE and SWECHA_PASSWORD in Railway variables."
+            message="Set Swecha credentials in Railway variables."
         )
         return redirect("/")
 
