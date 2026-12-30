@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from flask import (
     Flask, request, redirect, url_for,
-    session, render_template_string
+    session, render_template_string, jsonify
 )
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
@@ -21,7 +21,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 APP_HOST = "0.0.0.0"
 APP_PORT = int(os.environ.get("PORT", "5000"))
 
-# Authorized staging hostname only.
+# Authorized staging host ONLY.
 STAGING_HOST = "corpus.swecha.org"
 LOGIN_URL = "https://corpus.swecha.org/login"
 PROOFREADING_URL = "https://corpus.swecha.org/tools/audio-proofreading"
@@ -72,6 +72,7 @@ state = {
     "browser": "Not launched",
     "login": "Not checked",
     "proofreading": "Not checked",
+    "current_url": "",
     "yes_controls": 0,
     "no_controls": 0,
     "question_pairs": 0,
@@ -136,11 +137,12 @@ def login_required(func):
 
 
 # ==================================================
-# STAGING HOST RESTRICTION
+# HOST RESTRICTION
 # ==================================================
 
 def check_staging_url(url):
     parsed = urlparse(url)
+
     return (
         parsed.scheme == "https"
         and parsed.hostname == STAGING_HOST
@@ -150,7 +152,7 @@ def check_staging_url(url):
 def safe_goto(page, url):
     if not check_staging_url(url):
         raise RuntimeError(
-            f"Navigation blocked: only {STAGING_HOST} is allowed."
+            f"Navigation blocked. Only {STAGING_HOST} is allowed."
         )
 
     page.goto(
@@ -161,12 +163,14 @@ def safe_goto(page, url):
 
     if not check_staging_url(page.url):
         raise RuntimeError(
-            "The page redirected outside the authorized staging host."
+            "Page redirected outside the authorized staging host."
         )
+
+    update_state(current_url=page.url)
 
 
 # ==================================================
-# PLAYWRIGHT FIELD HELPERS
+# LOGIN HELPERS
 # ==================================================
 
 def first_visible(page, selectors):
@@ -178,8 +182,10 @@ def first_visible(page, selectors):
 
             for index in range(count):
                 element = locator.nth(index)
+
                 if element.is_visible():
                     return element
+
         except Exception:
             continue
 
@@ -197,7 +203,9 @@ def find_phone_input(page):
 
 
 def find_password_input(page):
-    return first_visible(page, ['input[type="password"]'])
+    return first_visible(page, [
+        'input[type="password"]'
+    ])
 
 
 def inspect_login_controls(page):
@@ -208,6 +216,7 @@ def inspect_login_controls(page):
             elements => elements.filter(el => {
                 const r = el.getBoundingClientRect();
                 const s = getComputedStyle(el);
+
                 return r.width > 0 &&
                        r.height > 0 &&
                        s.display !== 'none' &&
@@ -223,24 +232,16 @@ def inspect_login_controls(page):
                 type: el.getAttribute('type')
             })).slice(0, 30)
         """)
+
     except Exception as exc:
-        add_log(f"Login diagnostics failed: {exc}", "WARNING")
+        add_log(
+            f"Login diagnostics failed: {exc}",
+            "WARNING"
+        )
         return []
 
 
-# ==================================================
-# LOGIN BUTTON LOCATOR
-# ==================================================
-
 def click_login_button(page):
-    """
-    Find the visible Login button in the nearest ancestor
-    of the password input that contains exactly one visible
-    Login button.
-
-    This avoids assuming the website uses a <form>.
-    """
-
     password = page.locator('input[type="password"]')
 
     if password.count() != 1:
@@ -248,8 +249,7 @@ def click_login_button(page):
             f"Expected one password input; found {password.count()}."
         )
 
-    # Walk upward from the password input and identify
-    # the nearest ancestor containing exactly one visible Login button.
+    # Find the nearest ancestor containing exactly one visible Login button.
     button_index = password.evaluate("""
         password => {
             let current = password.parentElement;
@@ -294,8 +294,8 @@ def click_login_button(page):
 
     if button_index < 0:
         raise RuntimeError(
-            "Could not uniquely identify the Login button "
-            "near the password input. No button was clicked."
+            "Could not uniquely identify the Login button. "
+            "No button was clicked."
         )
 
     buttons = page.locator(
@@ -308,12 +308,11 @@ def click_login_button(page):
         raise RuntimeError("Identified Login button is not visible.")
 
     button.click(timeout=15000)
-
     add_log("Clicked the uniquely identified Login button.")
 
 
 # ==================================================
-# PROOFREADING PAGE DIAGNOSTICS
+# PROOFREADING DIAGNOSTICS
 # ==================================================
 
 def inspect_proofreading_page(page):
@@ -332,7 +331,10 @@ def inspect_proofreading_page(page):
         ).count()
 
     except Exception as exc:
-        add_log(f"Control inspection warning: {exc}", "WARNING")
+        add_log(
+            f"Control inspection warning: {exc}",
+            "WARNING"
+        )
 
     pairs = min(yes_count, no_count)
 
@@ -340,7 +342,8 @@ def inspect_proofreading_page(page):
         yes_controls=yes_count,
         no_controls=no_count,
         question_pairs=pairs,
-        last_check=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        last_check=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        current_url=page.url
     )
 
     add_log(
@@ -350,7 +353,7 @@ def inspect_proofreading_page(page):
 
 
 # ==================================================
-# SINGLE BROWSER SESSION
+# BROWSER SESSION
 # ==================================================
 
 def run_browser_session():
@@ -367,6 +370,7 @@ def run_browser_session():
         no_controls=0,
         question_pairs=0,
         last_restart=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        current_url="",
         error=""
     )
 
@@ -425,9 +429,10 @@ def run_browser_session():
 
             if page.locator('input[type="password"]').count() > 0:
                 update_state(login="Login not confirmed")
+
                 raise RuntimeError(
                     "Password field remains visible after login. "
-                    "Check the login response and credentials."
+                    "Check the login response."
                 )
 
             update_state(login="Login appears successful")
@@ -435,12 +440,15 @@ def run_browser_session():
 
             add_log("Opening proofreading page.")
             safe_goto(page, PROOFREADING_URL)
+
             page.wait_for_timeout(4000)
 
             update_state(proofreading="Page opened")
             add_log("Proofreading page opened.")
 
+            # Monitor the page without making proofreading decisions.
             while not stop_event.is_set():
+
                 if not check_staging_url(page.url):
                     raise RuntimeError(
                         "Browser navigated outside staging hostname."
@@ -450,6 +458,7 @@ def run_browser_session():
                     raise RuntimeError("Browser page was closed.")
 
                 inspect_proofreading_page(page)
+
                 stop_event.wait(CHECK_INTERVAL)
 
         finally:
@@ -470,7 +479,7 @@ def run_browser_session():
 
 
 # ==================================================
-# WORKER: NO AUTOMATIC RETRY LOOP
+# WORKER
 # ==================================================
 
 def worker_loop():
@@ -478,20 +487,25 @@ def worker_loop():
     add_log("Background worker started.")
 
     try:
-        # Exactly one attempt. If it fails, stop and report the error.
         run_browser_session()
 
     except Exception as exc:
         message = str(exc)
         update_state(error=message)
-        add_log(f"Worker stopped because of error: {message}", "ERROR")
+        add_log(
+            f"Worker stopped because of error: {message}",
+            "ERROR"
+        )
 
     finally:
         update_state(
             running=False,
             browser="Stopped"
         )
-        add_log("Worker stopped. No automatic retry scheduled.")
+
+        add_log(
+            "Worker stopped. No automatic retry scheduled."
+        )
 
 
 # ==================================================
@@ -511,8 +525,8 @@ def start_worker():
         daemon=True,
         name="SwechaBrowserWorker"
     )
-    worker_thread.start()
 
+    worker_thread.start()
     return True
 
 
@@ -521,7 +535,7 @@ def stop_worker():
 
 
 # ==================================================
-# DASHBOARD HTML
+# DASHBOARD
 # ==================================================
 
 PAGE = """
@@ -530,6 +544,7 @@ PAGE = """
 <head>
     <title>Swecha Agent</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
+
     <style>
         body {
             font-family: Arial, sans-serif;
@@ -538,7 +553,12 @@ PAGE = """
             padding: 24px;
             color: #222;
         }
-        .container { max-width: 950px; margin: auto; }
+
+        .container {
+            max-width: 950px;
+            margin: auto;
+        }
+
         .card {
             background: white;
             padding: 22px;
@@ -546,9 +566,15 @@ PAGE = """
             border-radius: 12px;
             box-shadow: 0 2px 8px rgba(0,0,0,.06);
         }
-        .status { font-size: 20px; font-weight: bold; }
+
+        .status {
+            font-size: 20px;
+            font-weight: bold;
+        }
+
         .green { color: #16803c; }
         .red { color: #c62828; }
+
         button {
             border: 0;
             padding: 11px 18px;
@@ -557,25 +583,33 @@ PAGE = """
             font-size: 15px;
             margin: 4px;
         }
+
         .start { background: #16803c; color: white; }
         .stop { background: #c62828; color: white; }
         .logout { background: #555; color: white; }
+
         .diagnostic {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            grid-template-columns: repeat(
+                auto-fit,
+                minmax(170px, 1fr)
+            );
             gap: 12px;
         }
+
         .metric {
             background: #f1f4f7;
             padding: 14px;
             border-radius: 8px;
             overflow-wrap: anywhere;
         }
+
         .metric strong {
             display: block;
             font-size: 19px;
             margin-top: 8px;
         }
+
         .logs {
             background: #111827;
             color: #d1fae5;
@@ -587,10 +621,24 @@ PAGE = """
             font-family: monospace;
             font-size: 12px;
         }
-        .muted { color: #666; font-size: 13px; }
-        .error { color: #c62828; overflow-wrap: anywhere; }
+
+        .muted {
+            color: #666;
+            font-size: 13px;
+        }
+
+        .error {
+            color: #c62828;
+            overflow-wrap: anywhere;
+        }
+
+        .url {
+            overflow-wrap: anywhere;
+            font-size: 13px;
+        }
     </style>
 </head>
+
 <body>
 <div class="container">
 
@@ -623,29 +671,57 @@ PAGE = """
         <h2>Browser diagnostics</h2>
 
         <div class="diagnostic">
-            <div class="metric">Yes controls
+            <div class="metric">
+                Yes controls
                 <strong id="yes">{{ data.yes_controls }}</strong>
             </div>
-            <div class="metric">No controls
+
+            <div class="metric">
+                No controls
                 <strong id="no">{{ data.no_controls }}</strong>
             </div>
-            <div class="metric">Question pairs
+
+            <div class="metric">
+                Question pairs
                 <strong id="pairs">{{ data.question_pairs }} / 5</strong>
             </div>
-            <div class="metric">Browser
+
+            <div class="metric">
+                Browser
                 <strong id="browser">{{ data.browser }}</strong>
             </div>
-            <div class="metric">Login
+
+            <div class="metric">
+                Login
                 <strong id="login">{{ data.login }}</strong>
             </div>
-            <div class="metric">Proofreading page
+
+            <div class="metric">
+                Proofreading page
                 <strong id="proofreading">{{ data.proofreading }}</strong>
             </div>
         </div>
 
-        <p>Last check: <span id="last_check">{{ data.last_check }}</span></p>
-        <p>Last browser restart: <span id="last_restart">{{ data.last_restart }}</span></p>
-        <p>Completed batches: {{ data.completed_batches }}</p>
+        <p>
+            Current URL:
+            <span class="url" id="current_url">{{ data.current_url }}</span>
+        </p>
+
+        <p>
+            Last check:
+            <span id="last_check">{{ data.last_check }}</span>
+        </p>
+
+        <p>
+            Last browser start:
+            <span id="last_restart">{{ data.last_restart }}</span>
+        </p>
+
+        <p>
+            Completed batches:
+            {{ data.completed_batches }}
+        </p>
+
         <p class="error" id="error">{{ data.error }}</p>
 
         <p class="muted">
@@ -656,8 +732,12 @@ PAGE = """
 
     <div class="card">
         <h2>Live worker logs</h2>
+
         <div class="logs" id="logs">{{ data.logs | join('\\n') }}</div>
-        <p class="muted">Worker messages refresh automatically.</p>
+
+        <p class="muted">
+            Worker messages refresh automatically.
+        </p>
     </div>
 
 </div>
@@ -666,33 +746,49 @@ PAGE = """
 async function refreshDashboard() {
     try {
         const response = await fetch("/status");
+
         if (!response.ok) return;
 
         const d = await response.json();
 
         document.getElementById("yes").textContent = d.yes_controls;
         document.getElementById("no").textContent = d.no_controls;
+
         document.getElementById("pairs").textContent =
             d.question_pairs + " / 5";
+
         document.getElementById("browser").textContent = d.browser;
         document.getElementById("login").textContent = d.login;
+
         document.getElementById("proofreading").textContent =
             d.proofreading;
-        document.getElementById("last_check").textContent = d.last_check;
-        document.getElementById("last_restart").textContent = d.last_restart;
-        document.getElementById("error").textContent = d.error || "";
+
+        document.getElementById("current_url").textContent =
+            d.current_url || "";
+
+        document.getElementById("last_check").textContent =
+            d.last_check;
+
+        document.getElementById("last_restart").textContent =
+            d.last_restart;
+
+        document.getElementById("error").textContent =
+            d.error || "";
 
         const logBox = document.getElementById("logs");
+
         const wasAtBottom =
-            logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 30;
+            logBox.scrollTop + logBox.clientHeight >=
+            logBox.scrollHeight - 30;
 
         logBox.textContent = d.logs.join("\\n");
 
         if (wasAtBottom) {
             logBox.scrollTop = logBox.scrollHeight;
         }
+
     } catch (e) {
-        // Keep the dashboard visible if a refresh fails.
+        // Keep dashboard available if refresh fails.
     }
 }
 
@@ -710,12 +806,14 @@ LOGIN_PAGE = """
 <head>
     <title>Swecha Agent Login</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
+
     <style>
         body {
             font-family: Arial, sans-serif;
             background: #f4f6f8;
             padding: 30px;
         }
+
         .card {
             background: white;
             max-width: 400px;
@@ -723,12 +821,14 @@ LOGIN_PAGE = """
             padding: 25px;
             border-radius: 12px;
         }
+
         input {
             width: 100%;
             box-sizing: border-box;
             padding: 12px;
             margin: 8px 0 16px;
         }
+
         button {
             width: 100%;
             padding: 12px;
@@ -737,9 +837,11 @@ LOGIN_PAGE = """
             border: 0;
             border-radius: 7px;
         }
+
         .error { color: #c62828; }
     </style>
 </head>
+
 <body>
 <div class="card">
     <h2>Swecha Agent Login</h2>
@@ -750,11 +852,22 @@ LOGIN_PAGE = """
 
     <form method="POST" action="/login">
         <input type="hidden" name="csrf_token" value="{{ token }}">
+
         <label>Username</label>
-        <input name="username" required autocomplete="username">
+        <input
+            name="username"
+            required
+            autocomplete="username"
+        >
+
         <label>Password</label>
-        <input type="password" name="password" required
-               autocomplete="current-password">
+        <input
+            type="password"
+            name="password"
+            required
+            autocomplete="current-password"
+        >
+
         <button type="submit">Login</button>
     </form>
 </div>
@@ -782,11 +895,16 @@ def login():
     messages = []
 
     if request.method == "POST":
+
         if not valid_csrf():
-            messages.append("Invalid session token. Refresh and try again.")
+            messages.append(
+                "Invalid session token. Refresh and try again."
+            )
 
         elif not CONTROL_USERNAME or not CONTROL_PASSWORD:
-            messages.append("Dashboard credentials are not configured.")
+            messages.append(
+                "Dashboard credentials are not configured."
+            )
 
         else:
             username = request.form.get("username", "")
@@ -795,6 +913,7 @@ def login():
             valid_user = secrets.compare_digest(
                 username, CONTROL_USERNAME
             )
+
             valid_password = secrets.compare_digest(
                 password, CONTROL_PASSWORD
             )
@@ -804,6 +923,7 @@ def login():
                 session.permanent = True
                 session["authenticated"] = True
                 csrf_token()
+
                 return redirect(url_for("dashboard"))
 
             messages.append("Invalid username or password.")
@@ -824,7 +944,10 @@ def start():
     if start_worker():
         add_log("Agent start requested.")
     else:
-        add_log("Worker is already running.", "WARNING")
+        add_log(
+            "Worker is already running.",
+            "WARNING"
+        )
 
     return redirect(url_for("dashboard"))
 
@@ -835,8 +958,9 @@ def stop():
     if not valid_csrf():
         return "Invalid CSRF token", 400
 
-    stop_event.set()
+    stop_worker()
     add_log("Agent stop requested.")
+
     return redirect(url_for("dashboard"))
 
 
@@ -853,7 +977,7 @@ def logout():
 @app.route("/status")
 @login_required
 def status():
-    return get_state()
+    return jsonify(get_state())
 
 
 # ==================================================
