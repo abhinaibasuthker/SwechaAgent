@@ -7,6 +7,7 @@ import threading
 from collections import deque
 from datetime import datetime
 from functools import wraps
+from urllib.parse import urlparse
 
 from flask import (
     Flask, request, session, redirect, url_for,
@@ -34,8 +35,7 @@ SWECHA_PASSWORD = os.getenv("SWECHA_PASSWORD", "")
 SECRET_KEY = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
 
 RESTART_INTERVAL = 600
-POLL_INTERVAL = 2
-
+POLL_INTERVAL = 3
 MAX_LOG_LINES = 300
 
 # ============================================================
@@ -53,7 +53,7 @@ app.config.update(
 )
 
 # ============================================================
-# SHARED WORKER STATE
+# SHARED STATE
 # ============================================================
 
 state_lock = threading.Lock()
@@ -80,15 +80,15 @@ state = {
 
 
 def add_log(message, level="INFO"):
-    """Add a timestamped, dashboard-visible log message."""
-
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    # Avoid accidentally logging credentials.
     safe_message = str(message)
 
-    for secret in (SWECHA_PHONE, SWECHA_PASSWORD,
-                   CONTROL_USERNAME, CONTROL_PASSWORD):
+    for secret in (
+        SWECHA_PHONE,
+        SWECHA_PASSWORD,
+        CONTROL_USERNAME,
+        CONTROL_PASSWORD,
+    ):
         if secret:
             safe_message = safe_message.replace(secret, "[REDACTED]")
 
@@ -111,7 +111,7 @@ def get_state():
 
 
 # ============================================================
-# AUTHENTICATION AND CSRF
+# AUTHENTICATION
 # ============================================================
 
 def get_csrf_token():
@@ -122,8 +122,9 @@ def get_csrf_token():
 
 
 def check_csrf():
-    supplied = request.form.get("csrf_token") or request.headers.get(
-        "X-CSRF-Token", ""
+    supplied = (
+        request.form.get("csrf_token")
+        or request.headers.get("X-CSRF-Token", "")
     )
 
     expected = session.get("csrf_token", "")
@@ -150,72 +151,65 @@ LOGIN_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Swecha Agent Login</title>
-    <style>
-        body {
-            background: #111827;
-            color: white;
-            font-family: Arial, sans-serif;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            min-height: 100vh;
-            margin: 0;
-        }
-        .panel {
-            width: 330px;
-            padding: 28px;
-            background: #1f2937;
-            border-radius: 14px;
-        }
-        input, button {
-            width: 100%;
-            box-sizing: border-box;
-            padding: 12px;
-            margin-top: 12px;
-            border-radius: 7px;
-            border: 1px solid #374151;
-        }
-        input {
-            background: #111827;
-            color: white;
-        }
-        button {
-            background: #2563eb;
-            color: white;
-            border: none;
-            cursor: pointer;
-        }
-        .error { color: #f87171; }
-    </style>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swecha Agent Login</title>
+<style>
+body {
+    background:#111827;
+    color:white;
+    font-family:Arial,sans-serif;
+    display:flex;
+    justify-content:center;
+    align-items:center;
+    min-height:100vh;
+    margin:0;
+}
+.panel {
+    width:330px;
+    padding:28px;
+    background:#1f2937;
+    border-radius:14px;
+}
+input,button {
+    width:100%;
+    box-sizing:border-box;
+    padding:12px;
+    margin-top:12px;
+    border-radius:7px;
+}
+input {
+    background:#111827;
+    color:white;
+    border:1px solid #374151;
+}
+button {
+    background:#2563eb;
+    color:white;
+    border:0;
+    cursor:pointer;
+}
+.error {color:#f87171;}
+</style>
 </head>
 <body>
-    <div class="panel">
-        <h2>Swecha Agent</h2>
-        <p>Dashboard login</p>
+<div class="panel">
+<h2>Swecha Agent</h2>
+<p>Dashboard login</p>
 
-        {% if error %}
-            <p class="error">{{ error }}</p>
-        {% endif %}
+{% if error %}
+<p class="error">{{ error }}</p>
+{% endif %}
 
-        <form method="POST">
-            <input type="hidden" name="csrf_token" value="{{ csrf }}">
-
-            <input name="username"
-                   placeholder="Dashboard username"
-                   autocomplete="username"
-                   required>
-
-            <input name="password"
-                   type="password"
-                   placeholder="Dashboard password"
-                   autocomplete="current-password"
-                   required>
-
-            <button type="submit">Login</button>
-        </form>
-    </div>
+<form method="POST">
+<input type="hidden" name="csrf_token" value="{{ csrf }}">
+<input name="username" placeholder="Dashboard username"
+       autocomplete="username" required>
+<input name="password" type="password"
+       placeholder="Dashboard password"
+       autocomplete="current-password" required>
+<button type="submit">Login</button>
+</form>
+</div>
 </body>
 </html>
 """
@@ -232,12 +226,14 @@ def login():
         username = request.form.get("username", "")
         password = request.form.get("password", "")
 
-        if (
+        valid = (
             CONTROL_USERNAME
             and CONTROL_PASSWORD
             and secrets.compare_digest(username, CONTROL_USERNAME)
             and secrets.compare_digest(password, CONTROL_PASSWORD)
-        ):
+        )
+
+        if valid:
             session.clear()
             session["authenticated"] = True
             session["csrf_token"] = secrets.token_urlsafe(32)
@@ -270,173 +266,178 @@ DASHBOARD_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Swecha Agent</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swecha Agent</title>
 
-    <style>
-        * { box-sizing: border-box; }
+<style>
+* {box-sizing:border-box;}
 
-        body {
-            margin: 0;
-            padding: 22px;
-            background: #0b1120;
-            color: #e5e7eb;
-            font-family: Arial, sans-serif;
-        }
+body {
+    margin:0;
+    padding:22px;
+    background:#0b1120;
+    color:#e5e7eb;
+    font-family:Arial,sans-serif;
+}
 
-        .container {
-            max-width: 1050px;
-            margin: auto;
-        }
+.container {
+    max-width:1050px;
+    margin:auto;
+}
 
-        .panel {
-            background: #172033;
-            border: 1px solid #293449;
-            border-radius: 12px;
-            padding: 18px;
-            margin-bottom: 16px;
-        }
+.panel {
+    background:#172033;
+    border:1px solid #293449;
+    border-radius:12px;
+    padding:18px;
+    margin-bottom:16px;
+}
 
-        h1 { margin-top: 0; }
+h1 {margin-top:0;}
 
-        .status {
-            font-size: 20px;
-            font-weight: bold;
-        }
+.status {
+    font-size:20px;
+    font-weight:bold;
+}
 
-        .green { color: #4ade80; }
-        .red { color: #f87171; }
-        .yellow { color: #facc15; }
+.green {color:#4ade80;}
+.red {color:#f87171;}
+.yellow {color:#facc15;}
 
-        .buttons {
-            display: flex;
-            gap: 10px;
-            flex-wrap: wrap;
-        }
+.buttons {
+    display:flex;
+    gap:10px;
+    flex-wrap:wrap;
+}
 
-        button {
-            border: 0;
-            border-radius: 7px;
-            padding: 11px 18px;
-            cursor: pointer;
-            color: white;
-            font-weight: bold;
-        }
+button {
+    border:0;
+    border-radius:7px;
+    padding:11px 18px;
+    cursor:pointer;
+    color:white;
+    font-weight:bold;
+}
 
-        .start { background: #15803d; }
-        .stop { background: #b91c1c; }
-        .logout { background: #475569; }
+.start {background:#15803d;}
+.stop {background:#b91c1c;}
+.logout {background:#475569;}
 
-        .logbox {
-            height: 360px;
-            overflow-y: auto;
-            background: #080d18;
-            border: 1px solid #293449;
-            border-radius: 8px;
-            padding: 12px;
-            font-family: monospace;
-            font-size: 12px;
-            white-space: pre-wrap;
-            overflow-wrap: anywhere;
-        }
+.logbox {
+    height:380px;
+    overflow-y:auto;
+    background:#080d18;
+    border:1px solid #293449;
+    border-radius:8px;
+    padding:12px;
+    font-family:monospace;
+    font-size:12px;
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+}
 
-        .metric {
-            display: inline-block;
-            margin: 8px 20px 8px 0;
-        }
+.metric {
+    display:inline-block;
+    margin:8px 20px 8px 0;
+}
 
-        .small {
-            color: #9ca3af;
-            font-size: 13px;
-        }
+.small {
+    color:#9ca3af;
+    font-size:13px;
+}
 
-        a { color: #93c5fd; }
-    </style>
+a {color:#93c5fd;}
+</style>
 </head>
 
 <body>
 <div class="container">
 
-    <div class="panel">
-        <h1>Swecha Agent</h1>
-        <div id="mainStatus" class="status yellow">Loading...</div>
-        <p id="message">Connecting to agent...</p>
+<div class="panel">
+<h1>Swecha Agent</h1>
 
-        <div class="buttons">
-            <button class="start" onclick="sendAction('/api/start')">
-                Start Agent
-            </button>
+<div id="mainStatus" class="status yellow">Loading...</div>
+<p id="message">Connecting...</p>
 
-            <button class="stop" onclick="sendAction('/api/stop')">
-                Stop Agent
-            </button>
+<div class="buttons">
+<button class="start" onclick="sendAction('/api/start')">
+Start Agent
+</button>
 
-            <form method="POST" action="/logout">
-                <input type="hidden" name="csrf_token" value="{{ csrf }}">
-                <button class="logout" type="submit">Logout</button>
-            </form>
-        </div>
-    </div>
+<button class="stop" onclick="sendAction('/api/stop')">
+Stop Agent
+</button>
 
-    <div class="panel">
-        <h2>Browser diagnostics</h2>
+<form method="POST" action="/logout">
+<input type="hidden" name="csrf_token" value="{{ csrf }}">
+<button class="logout" type="submit">Logout</button>
+</form>
+</div>
+</div>
 
-        <div class="metric">
-            <strong>Yes controls:</strong>
-            <span id="yesCount">0</span>
-        </div>
+<div class="panel">
+<h2>Browser diagnostics</h2>
 
-        <div class="metric">
-            <strong>No controls:</strong>
-            <span id="noCount">0</span>
-        </div>
+<div class="metric">
+<strong>Yes controls:</strong>
+<span id="yesCount">0</span>
+</div>
 
-        <div class="metric">
-            <strong>Question pairs:</strong>
-            <span id="questions">0 / 5</span>
-        </div>
+<div class="metric">
+<strong>No controls:</strong>
+<span id="noCount">0</span>
+</div>
 
-        <p>Browser: <span id="browserStatus">Not started</span></p>
-        <p>Login: <span id="loginStatus">Not checked</span></p>
-        <p>Proofreading page: <span id="pageStatus">Not checked</span></p>
-        <p>Last check: <span id="lastCheck">Never</span></p>
-        <p>Last browser restart: <span id="lastRestart">Never</span></p>
-        <p>Completed batches: <span id="batches">0</span></p>
-    </div>
+<div class="metric">
+<strong>Question pairs:</strong>
+<span id="questions">0 / 5</span>
+</div>
 
-    <div class="panel">
-        <h2>Live worker logs</h2>
-        <p class="small">
-            New browser and worker messages will appear here automatically.
-        </p>
+<p>Browser: <span id="browserStatus">Not started</span></p>
+<p>Login: <span id="loginStatus">Not checked</span></p>
+<p>Proofreading page: <span id="pageStatus">Not checked</span></p>
+<p>Last check: <span id="lastCheck">Never</span></p>
+<p>Last browser restart: <span id="lastRestart">Never</span></p>
+<p>Completed batches: <span id="batches">0</span></p>
+</div>
 
-        <div id="logs" class="logbox">Waiting for logs...</div>
+<div class="panel">
+<h2>Live worker logs</h2>
 
-        <div class="buttons" style="margin-top:12px">
-            <button class="logout" onclick="refreshLogs()">Refresh logs</button>
-            <button class="logout" onclick="clearLogs()">Clear display</button>
-        </div>
-    </div>
+<p class="small">
+Browser and worker messages appear here automatically.
+</p>
 
-    <div class="panel small">
-        Monitoring only. This dashboard does not make proofreading decisions
-        or submit answers. Staging website:
-        <a href="https://corpus.swecha.org/tools/audio-proofreading"
-           target="_blank" rel="noopener">
-           Open Audio Proofreading
-        </a>
-    </div>
+<div id="logs" class="logbox">Waiting for logs...</div>
+
+<div class="buttons" style="margin-top:12px">
+<button class="logout" onclick="refreshLogs()">Refresh logs</button>
+<button class="logout" onclick="clearLogs()">Clear display</button>
+</div>
+</div>
+
+<div class="panel small">
+Monitoring only. This dashboard does not make proofreading decisions
+or submit answers.
+
+Staging website:
+<a href="https://corpus.swecha.org/tools/audio-proofreading"
+target="_blank" rel="noopener">
+Open Audio Proofreading
+</a>
+</div>
 
 </div>
 
 <script>
 const csrfToken = {{ csrf | tojson }};
+let previousLogs = "";
 
 async function sendAction(path) {
     try {
         const response = await fetch(path, {
-            method: "POST",
-            headers: { "X-CSRF-Token": csrfToken }
+            method:"POST",
+            headers:{"X-CSRF-Token":csrfToken}
         });
 
         const result = await response.json();
@@ -448,11 +449,9 @@ async function sendAction(path) {
         refreshStatus();
         refreshLogs();
     } catch (error) {
-        alert("Could not contact the dashboard.");
+        alert("Could not contact dashboard.");
     }
 }
-
-let previousLogs = "";
 
 async function refreshStatus() {
     try {
@@ -462,30 +461,32 @@ async function refreshStatus() {
         const s = await response.json();
 
         const main = document.getElementById("mainStatus");
+
         main.textContent = s.running ? "RUNNING" : "STOPPED";
         main.className = "status " + (s.running ? "green" : "red");
 
         document.getElementById("message").textContent = s.message;
         document.getElementById("yesCount").textContent = s.yes_count;
         document.getElementById("noCount").textContent = s.no_count;
+
         document.getElementById("questions").textContent =
             s.questions + " / 5";
 
         document.getElementById("browserStatus").textContent =
             s.browser_status;
+
         document.getElementById("loginStatus").textContent =
             s.login_status;
+
         document.getElementById("pageStatus").textContent =
             s.page_status;
+
         document.getElementById("lastCheck").textContent = s.last_check;
         document.getElementById("lastRestart").textContent = s.last_restart;
         document.getElementById("batches").textContent =
             s.completed_batches;
 
-    } catch (error) {
-        document.getElementById("message").textContent =
-            "Unable to read worker status.";
-    }
+    } catch (error) {}
 }
 
 async function refreshLogs() {
@@ -495,24 +496,21 @@ async function refreshLogs() {
 
         const data = await response.json();
         const box = document.getElementById("logs");
+        const content = data.logs.join("\\n");
 
-        const newContent = data.logs.join("\\n");
-
-        if (newContent !== previousLogs) {
-            box.textContent = newContent || "No logs yet.";
+        if (content !== previousLogs) {
+            box.textContent = content || "No logs yet.";
             box.scrollTop = box.scrollHeight;
-            previousLogs = newContent;
+            previousLogs = content;
         }
-    } catch (error) {
-        // The next polling cycle will retry.
-    }
+    } catch (error) {}
 }
 
 async function clearLogs() {
     try {
         await fetch("/api/logs/clear", {
-            method: "POST",
-            headers: { "X-CSRF-Token": csrfToken }
+            method:"POST",
+            headers:{"X-CSRF-Token":csrfToken}
         });
 
         previousLogs = "";
@@ -526,7 +524,6 @@ refreshLogs();
 setInterval(refreshStatus, 3000);
 setInterval(refreshLogs, 3000);
 </script>
-
 </body>
 </html>
 """
@@ -542,7 +539,7 @@ def dashboard():
 
 
 # ============================================================
-# API ENDPOINTS
+# API
 # ============================================================
 
 @app.route("/api/status")
@@ -574,18 +571,22 @@ def clear_logs():
 @app.route("/api/start", methods=["POST"])
 @login_required
 def start_agent():
-    check_csrf()
-
     global worker_thread
+
+    check_csrf()
 
     if worker_thread and worker_thread.is_alive():
         return jsonify({
             "success": True,
-            "message": "Worker is already running."
+            "message": "Worker already running."
         })
 
     if not SWECHA_PHONE or not SWECHA_PASSWORD:
-        add_log("Missing SWECHA_PHONE or SWECHA_PASSWORD environment variable.", "ERROR")
+        add_log(
+            "Missing SWECHA_PHONE or SWECHA_PASSWORD environment variable.",
+            "ERROR",
+        )
+
         return jsonify({
             "error": "Swecha login environment variables are missing."
         }), 400
@@ -599,13 +600,9 @@ def start_agent():
     )
 
     worker_thread.start()
-
     add_log("Agent start requested.")
 
-    return jsonify({
-        "success": True,
-        "message": "Agent started."
-    })
+    return jsonify({"success": True})
 
 
 @app.route("/api/stop", methods=["POST"])
@@ -620,12 +617,9 @@ def stop_agent():
         message="Stop requested. Browser is closing.",
     )
 
-    add_log("Stop requested by dashboard user.")
+    add_log("Stop requested.")
 
-    return jsonify({
-        "success": True,
-        "message": "Stop requested."
-    })
+    return jsonify({"success": True})
 
 
 # ============================================================
@@ -633,10 +627,6 @@ def stop_agent():
 # ============================================================
 
 def check_allowed_url(page):
-    """Prevent the browser from working on another hostname."""
-
-    from urllib.parse import urlparse
-
     hostname = urlparse(page.url).hostname
 
     if hostname != ALLOWED_HOST:
@@ -665,9 +655,7 @@ def first_visible(page, selectors):
 
 
 def safe_error(error):
-    """Return a short error message without credentials."""
-
-    message = str(error).replace("\\n", " ")
+    message = str(error).replace("\n", " ")
 
     for secret in (SWECHA_PHONE, SWECHA_PASSWORD):
         if secret:
@@ -676,15 +664,40 @@ def safe_error(error):
     return message[:350]
 
 
+def inspect_login_controls(page):
+    """
+    Inspect visible controls without reading credentials
+    or personal content.
+    """
+
+    return page.locator(
+        "button, [role='button'], input[type='submit'], a"
+    ).evaluate_all("""
+        elements => elements.filter(el => {
+            const r = el.getBoundingClientRect();
+            const s = getComputedStyle(el);
+
+            return r.width > 0 &&
+                   r.height > 0 &&
+                   s.display !== 'none' &&
+                   s.visibility !== 'hidden';
+        }).map(el => ({
+            tag: el.tagName,
+            text: (
+                el.innerText ||
+                el.getAttribute('aria-label') ||
+                el.getAttribute('title') ||
+                ''
+            ).trim().slice(0, 60),
+            type: el.getAttribute('type'),
+            role: el.getAttribute('role'),
+            aria: el.getAttribute('aria-label')
+        })).slice(0, 30)
+    """)
+
+
 def inspect_yes_no_controls(page):
-    """
-    Inspect visible buttons only.
-
-    Does not read transcripts, audio contents, cookies,
-    passwords, or other form values.
-    """
-
-    result = page.locator(
+    return page.locator(
         "button, [role='button']"
     ).evaluate_all("""
         elements => {
@@ -723,8 +736,6 @@ def inspect_yes_no_controls(page):
         }
     """)
 
-    return result
-
 
 # ============================================================
 # BROWSER SESSION
@@ -749,7 +760,10 @@ def run_browser_session():
 
         browser = playwright.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"],
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
         )
 
         context = browser.new_context(
@@ -780,10 +794,10 @@ def run_browser_session():
             update_state(page_status="Staging login page opened")
             add_log("Staging login page opened.")
 
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(2000)
 
             # --------------------------------------------
-            # Find login inputs
+            # Locate login inputs
             # --------------------------------------------
 
             phone_input = first_visible(page, [
@@ -800,22 +814,33 @@ def run_browser_session():
 
             if phone_input is None:
                 raise RuntimeError(
-                    "Could not locate the staging phone-number input."
+                    "Could not locate staging phone input."
                 )
 
             if password_input is None:
                 raise RuntimeError(
-                    "Could not locate the staging password input."
+                    "Could not locate staging password input."
                 )
 
             add_log("Login form inputs located.")
 
-            # --------------------------------------------
-            # Fill and submit login form
-            # --------------------------------------------
-
             phone_input.fill(SWECHA_PHONE)
             password_input.fill(SWECHA_PASSWORD)
+
+            # --------------------------------------------
+            # Inspect the login button
+            # --------------------------------------------
+
+            add_log("Inspecting visible login controls.")
+
+            diagnostics = inspect_login_controls(page)
+
+            add_log(
+                "LOGIN CONTROL DIAGNOSTICS: " + str(diagnostics)
+            )
+
+            # Do not blindly click a generic button.
+            # Wait for the correct selector to be identified.
 
             login_button = first_visible(page, [
                 'button[type="submit"]',
@@ -823,31 +848,44 @@ def run_browser_session():
             ])
 
             if login_button is None:
-                raise RuntimeError(
-                    "Could not locate the staging login submit button."
+                update_state(
+                    login_status="Login button needs inspection",
+                    message="Login form found; submit control not identified.",
                 )
 
-            add_log("Submitting staging login form.")
+                add_log(
+                    "No standard submit button found. "
+                    "Review LOGIN CONTROL DIAGNOSTICS above.",
+                    "WARNING",
+                )
+
+                return
+
+            add_log("Standard login submit button located.")
 
             login_button.click()
 
             page.wait_for_timeout(5000)
             check_allowed_url(page)
 
-            # Check whether the login form is still visible.
-            password_still_visible = first_visible(page, [
-                'input[type="password"]',
-            ])
+            password_still_visible = first_visible(
+                page,
+                ['input[type="password"]'],
+            )
 
             if password_still_visible is not None:
                 update_state(login_status="Login not confirmed")
+
                 add_log(
-                    "Login may not have succeeded. Check the staging login page and selectors.",
+                    "Login may not have succeeded. "
+                    "The password field is still visible.",
                     "WARNING",
                 )
-            else:
-                update_state(login_status="Login appears successful")
-                add_log("Staging login appears successful.")
+
+                return
+
+            update_state(login_status="Login appears successful")
+            add_log("Staging login appears successful.")
 
             # --------------------------------------------
             # Open proofreading page
@@ -864,20 +902,20 @@ def run_browser_session():
             check_allowed_url(page)
             page.wait_for_timeout(4000)
 
-            update_state(page_status="Audio Proofreading page opened")
+            update_state(
+                page_status="Audio Proofreading page opened",
+                message="Monitoring proofreading controls.",
+            )
+
             add_log("Audio Proofreading page opened.")
 
             # --------------------------------------------
-            # Monitor controls without clicking them
+            # Monitor controls only
             # --------------------------------------------
 
             add_log(
                 "Monitoring visible Yes/No controls. "
                 "No answers will be selected or submitted."
-            )
-
-            update_state(
-                message="Monitoring proofreading controls.",
             )
 
             while not stop_event.is_set():
@@ -893,13 +931,11 @@ def run_browser_session():
                 yes_count = counts["yes"]
                 no_count = counts["no"]
 
-                question_count = min(
-                    yes_count,
-                    no_count,
-                    5,
-                )
+                question_count = min(yes_count, no_count, 5)
 
-                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                now = datetime.now().strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
 
                 update_state(
                     yes_count=yes_count,
@@ -912,17 +948,11 @@ def run_browser_session():
                     ),
                 )
 
-                if question_count > 0:
-                    add_log(
-                        f"Detected {yes_count} Yes controls and "
-                        f"{no_count} No controls. "
-                        f"Question pairs: {question_count}/5."
-                    )
-                else:
-                    add_log(
-                        "No visible Yes/No button pairs detected. "
-                        f"Visible matching labels: {counts['examples']}"
-                    )
+                add_log(
+                    f"Control scan: Yes={yes_count}, "
+                    f"No={no_count}, pairs={question_count}/5. "
+                    f"Labels={counts['examples']}"
+                )
 
                 page.wait_for_timeout(POLL_INTERVAL * 1000)
 
@@ -943,7 +973,7 @@ def run_browser_session():
 
 
 # ============================================================
-# BACKGROUND WORKER
+# WORKER
 # ============================================================
 
 def worker_loop():
@@ -958,7 +988,9 @@ def worker_loop():
         while not stop_event.is_set():
 
             try:
-                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                now = datetime.now().strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
 
                 update_state(
                     running=True,
@@ -1006,7 +1038,7 @@ def worker_loop():
 
 
 # ============================================================
-# STARTUP
+# HEALTH CHECK
 # ============================================================
 
 @app.route("/health")
@@ -1016,6 +1048,10 @@ def health():
         "service": "SwechaAgent",
     })
 
+
+# ============================================================
+# APPLICATION ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
     app.run(
