@@ -35,7 +35,7 @@ CONTROL_PASSWORD = os.environ.get("CONTROL_PASSWORD", "")
 SWECHA_PHONE = os.environ.get("SWECHA_PHONE", "")
 SWECHA_PASSWORD = os.environ.get("SWECHA_PASSWORD", "")
 
-SWECHA_URL = "https://korpus.swecha.org/tools/audio-proofreading"
+SWECHA_URL = "https://corpus.swecha.org/tools/audio-proofreading"
 
 if not app.secret_key or not CONTROL_USERNAME or not CONTROL_PASSWORD:
     raise RuntimeError(
