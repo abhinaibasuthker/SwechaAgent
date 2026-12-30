@@ -180,7 +180,7 @@ PAGE = """
 
     <div class="warning">
         <strong>STAGING TEST MODE</strong><br>
-        Authorized host: korpus.swecha.org<br>
+        Authorized host: corpus.swecha.org<br>
         Fixed test cases are used. The agent does not listen to audio.
         It does not automatically submit proofreading judgments.
     </div>
