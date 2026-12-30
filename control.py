@@ -2,7 +2,6 @@
 import os
 import re
 import secrets
-import logging
 import threading
 from datetime import datetime
 from functools import wraps
@@ -39,9 +38,9 @@ SWECHA_PHONE = os.environ.get("SWECHA_PHONE", "")
 SWECHA_PASSWORD = os.environ.get("SWECHA_PASSWORD", "")
 
 CHECK_INTERVAL = 5
+BATCH_LOAD_WAIT = 8
 
-# Fixed, repeatable test cases.
-# These are test inputs, not genuine proofreading decisions.
+# Fixed test inputs. These are not genuine proofreading judgments.
 TEST_DECISIONS = ["yes", "no", "yes", "no", "yes"]
 
 # ==================================================
@@ -59,6 +58,7 @@ state = {
     "browser": "Stopped",
     "error": "",
     "current_url": "",
+    "page_title": "",
     "yes_count": 0,
     "no_count": 0,
     "pairs": 0,
@@ -117,14 +117,15 @@ def csrf_protect():
     submitted = request.form.get("csrf_token", "")
     expected = session.get("csrf_token", "")
 
-    if not submitted or not expected:
-        return False
-
-    return secrets.compare_digest(submitted, expected)
+    return bool(
+        submitted
+        and expected
+        and secrets.compare_digest(submitted, expected)
+    )
 
 
 # ==================================================
-# DASHBOARD HTML
+# DASHBOARD
 # ==================================================
 
 PAGE = """
@@ -163,7 +164,7 @@ PAGE = """
             padding: 15px;
             border-radius: 8px;
             white-space: pre-wrap;
-            max-height: 400px;
+            max-height: 450px;
             overflow-y: auto;
         }
         .warning {
@@ -181,13 +182,14 @@ PAGE = """
     <div class="warning">
         <strong>STAGING TEST MODE</strong><br>
         Authorized host: corpus.swecha.org<br>
-        Fixed test cases are used. The agent does not listen to audio.
-        It does not automatically submit proofreading judgments.
+        Audio is not played or evaluated.
+        Automated submission is disabled.
     </div>
 
     <p><strong>Worker:</strong> {{ status.browser }}</p>
     <p><strong>Running:</strong> {{ status.running }}</p>
     <p><strong>Current URL:</strong> {{ status.current_url }}</p>
+    <p><strong>Page title:</strong> {{ status.page_title }}</p>
     <p><strong>Yes buttons:</strong> {{ status.yes_count }}</p>
     <p><strong>No buttons:</strong> {{ status.no_count }}</p>
     <p><strong>Record pairs:</strong> {{ status.pairs }}</p>
@@ -358,7 +360,7 @@ def stop():
         return "Invalid CSRF token", 400
 
     update_state(running=False)
-    add_log("Stop requested. Browser session will close at next check.")
+    add_log("Stop requested.")
     return redirect(url_for("dashboard"))
 
 
@@ -407,6 +409,7 @@ def inspect_proofreading_page(page):
 
     update_state(
         current_url=page.url,
+        page_title=page.title(),
         yes_count=yes_count,
         no_count=no_count,
         pairs=pairs,
@@ -419,6 +422,49 @@ def inspect_proofreading_page(page):
     )
 
     return pairs
+
+
+# ==================================================
+# BATCH LOADING AND DIAGNOSTICS
+# ==================================================
+
+def load_batch_if_available(page):
+    check_staging_url(page.url)
+
+    add_log(f"Page title: {page.title()}")
+
+    buttons_before = page.locator("button").all_text_contents()
+    add_log(f"Buttons before batch load: {buttons_before}")
+
+    load_button = page.get_by_role(
+        "button",
+        name=re.compile(r"^Load batch$", re.I)
+    )
+
+    if load_button.count() > 0 and load_button.first.is_visible():
+        add_log("Load batch button found.")
+
+        load_button.first.click()
+        page.wait_for_timeout(BATCH_LOAD_WAIT * 1000)
+
+        add_log("Batch load click completed.")
+    else:
+        add_log(
+            "Load batch button not found or not visible.",
+            "WARNING"
+        )
+
+    buttons_after = page.locator("button").all_text_contents()
+    add_log(f"Buttons after batch load: {buttons_after}")
+
+    body_text = page.locator("body").inner_text()
+
+    add_log(
+        "Page text preview: " +
+        body_text[:1200].replace("\n", " | ")
+    )
+
+    check_staging_url(page.url)
 
 
 # ==================================================
@@ -442,7 +488,9 @@ def run_browser_session():
 
         try:
             add_log("Opening authorized staging login page.")
+
             check_staging_url(LOGIN_URL)
+
             page.goto(
                 LOGIN_URL,
                 wait_until="domcontentloaded",
@@ -470,12 +518,13 @@ def run_browser_session():
             ).last
 
             login_button.click()
+
             page.wait_for_load_state(
                 "domcontentloaded",
                 timeout=30000
             )
 
-            add_log("Login submitted; checking resulting page.")
+            add_log("Login submitted.")
 
             check_staging_url(page.url)
 
@@ -486,13 +535,23 @@ def run_browser_session():
             )
 
             check_staging_url(page.url)
+
             add_log("Proofreading page opened.")
+
+            # Allow client-side page rendering.
+            page.wait_for_timeout(3000)
+
+            load_batch_if_available(page)
 
             while get_state()["running"]:
                 try:
                     inspect_proofreading_page(page)
+
                 except PlaywrightTimeoutError:
-                    add_log("Page inspection timed out.", "WARNING")
+                    add_log(
+                        "Page inspection timed out.",
+                        "WARNING"
+                    )
 
                 page.wait_for_timeout(CHECK_INTERVAL * 1000)
 
@@ -511,12 +570,14 @@ def worker_loop():
         running=True,
         browser="Starting",
         error="",
-        submission_status="Not submitted"
+        submission_status="Not submitted",
+        actioned_count=0
     )
 
     add_log("Background worker started.")
     add_log("TEST CASES: " + ", ".join(TEST_DECISIONS))
-    add_log("Monitoring only; no automatic proofreading submission.")
+    add_log("Staging monitor mode enabled.")
+    add_log("No automatic classification or submission.")
 
     try:
         update_state(browser="Launching Chromium")
@@ -524,7 +585,9 @@ def worker_loop():
 
     except Exception as exc:
         message = str(exc)
+
         update_state(error=message)
+
         add_log(
             f"Worker stopped because of error: {message}",
             "ERROR"
@@ -535,6 +598,7 @@ def worker_loop():
             running=False,
             browser="Stopped"
         )
+
         add_log("Worker stopped.")
 
 
