@@ -4,7 +4,6 @@ Configure all secrets strictly through Railway Variables / environment variables
 Intended strictly for isolated staging/test environments (TEST_MODE=true).
 """
 import os
-import random
 import re
 import secrets
 import threading
@@ -41,16 +40,6 @@ TEST_MODE = os.environ.get("TEST_MODE", "true").lower() == "true"
 ALLOW_TEST_SUBMISSION = os.environ.get("ALLOW_TEST_SUBMISSION", "true").lower() == "true"
 SESSION_RESTART_MINUTES = int(
     os.environ.get("SESSION_RESTART_MINUTES", os.environ.get("REPEAT_INTERVAL_MINUTES", "15"))
-)
-DECISION_MODE = os.environ.get("DECISION_MODE", "random")
-TEST_DECISIONS = [
-    x.strip().lower()
-    for x in os.environ.get("TEST_DECISIONS", "yes,no,yes,no,yes").split(",")
-    if x.strip().lower() in {"yes", "no"}
-]
-DEFAULT_SKIP_REASON = os.environ.get(
-    "TEST_SKIP_REASON",
-    "Automated staging test: synthetic test decision; audio was not evaluated.",
 )
 ACTION_WAIT_MS = int(os.environ.get("ACTION_WAIT_MS", "900"))
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "5"))
@@ -92,7 +81,7 @@ def add_log(msg: str) -> None:
     line = f"[{ts}] {msg}"
     with lock:
         state["logs"].append(line)
-        state["logs"] = state["logs"][-200:]
+        state["logs"] = state["logs"][-80:]
     print(line, flush=True)
 
 
@@ -100,12 +89,6 @@ def check_allowed_url(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
         raise RuntimeError(f"Blocked navigation to unauthorized URL: {url}")
-
-
-def pick_decision(index: int) -> str:
-    if DECISION_MODE == "random":
-        return random.choice(["yes", "no"])
-    return TEST_DECISIONS[index % len(TEST_DECISIONS)]
 
 
 def capture_failure_artifacts(page, label: str) -> None:
@@ -118,84 +101,13 @@ def capture_failure_artifacts(page, label: str) -> None:
     try:
         page.screenshot(path=str(png_path), full_page=True)
         html_path.write_text(page.content(), encoding="utf-8", errors="replace")
-        add_log(f"Saved failure artifacts: {png_path.name}, {html_path.name}")
-    except Exception as diag_exc:
-        add_log(f"Artifact capture skipped: {diag_exc}")
-
-
-def click_skip_reason_other(page, batch_no: int, idx: int) -> None:
-    skip_btn = page.get_by_role("button", name=re.compile(r"skip", re.I)).first
-    if skip_btn.count():
-        try:
-            skip_btn.wait_for(state="visible", timeout=6000)
-            skip_btn.scroll_into_view_if_needed(timeout=4000)
-            skip_btn.click(timeout=5000)
-            page.wait_for_timeout(ACTION_WAIT_MS)
-        except Exception:
-            add_log(f"Batch {batch_no} Record {idx}: Skip button not clickable; checking reason strip")
-
-    other_candidates = [
-        page.get_by_role("button", name=re.compile(r"other", re.I)),
-        page.get_by_role("radio", name=re.compile(r"other", re.I)),
-        page.get_by_role("option", name=re.compile(r"other", re.I)),
-        page.locator("label, [role='button'], span, div").filter(
-            has_text=re.compile(r"^\s*other\b", re.I)
-        ),
-    ]
-
-    clicked_other = False
-    for loc in other_candidates:
-        try:
-            target = loc.first
-            target.wait_for(state="visible", timeout=2500)
-            target.scroll_into_view_if_needed(timeout=3000)
-            target.click(timeout=4000)
-            clicked_other = True
-            break
-        except Exception:
-            continue
-
-    if not clicked_other:
-        selects = page.locator("select")
-        for i in range(selects.count()):
-            sel = selects.nth(i)
-            if sel.is_visible():
-                options = sel.locator("option").all_inner_texts()
-                match = next((o for o in options if re.search(r"other", o, re.I)), None)
-                if match:
-                    sel.select_option(label=match)
-                    clicked_other = True
-                    break
-
-    page.wait_for_timeout(ACTION_WAIT_MS)
-
-    reason_input = page.locator("textarea, input[placeholder*='reason' i]").first
-    if reason_input.count() and reason_input.is_visible():
-        reason_input.fill(DEFAULT_SKIP_REASON)
-        confirm = page.get_by_role(
-            "button", name=re.compile(r"^(confirm|submit|save|skip)$", re.I)
-        ).first
-        if confirm.count() and confirm.is_visible():
-            confirm.click(timeout=5000)
-            page.wait_for_timeout(ACTION_WAIT_MS)
-
-    if clicked_other:
-        add_log(f"Batch {batch_no} Record {idx}: NO -> Skip -> other clicked")
-    else:
-        add_log(f"Batch {batch_no} Record {idx}: NO -> Skip (no 'other' control visible)")
-
-
-def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
-    no_btn = page.get_by_role("button", name=re.compile(r"^No$", re.I)).first
-    no_btn.scroll_into_view_if_needed(timeout=5000)
-    no_btn.click(timeout=5000)
-    page.wait_for_timeout(ACTION_WAIT_MS)
-    click_skip_reason_other(page, batch_no, idx)
+    except Exception:
+        pass
 
 
 def submit_batch_if_ready(page, batch_no: int) -> bool:
     if not ALLOW_TEST_SUBMISSION:
-        add_log(f"Batch {batch_no}: submission blocked (ALLOW_TEST_SUBMISSION=false).")
+        add_log(f"Batch {batch_no} blocked (ALLOW_TEST_SUBMISSION=false)")
         return False
 
     submit_btn = page.get_by_role(
@@ -204,11 +116,10 @@ def submit_batch_if_ready(page, batch_no: int) -> bool:
     if submit_btn.count() and submit_btn.is_visible() and submit_btn.is_enabled():
         submit_btn.scroll_into_view_if_needed(timeout=5000)
         submit_btn.click(timeout=5000)
-        add_log(f"Batch {batch_no}: clicked Submit all")
         page.wait_for_timeout(2500)
+        add_log(f"Batch {batch_no} submitted")
         return True
 
-    add_log(f"Batch {batch_no}: Submit all button not ready yet.")
     return False
 
 
@@ -248,12 +159,11 @@ def run_session_window() -> None:
 
             while not stop_event.is_set() and time.monotonic() < session_deadline:
                 yes_initial = page.get_by_role("button", name=re.compile(r"^Yes$", re.I))
-                no_initial = page.get_by_role("button", name=re.compile(r"^No$", re.I))
                 submit_initial = page.get_by_role(
                     "button", name=re.compile(r"submit\s*all(\s*\(?\d+\)?)?", re.I)
                 )
 
-                if not yes_initial.count() and not no_initial.count():
+                if not yes_initial.count():
                     if submit_initial.count() and submit_initial.first.is_enabled():
                         with lock:
                             batch_no = max(1, state["batch_number"])
@@ -264,9 +174,7 @@ def run_session_window() -> None:
                     if load_btn.count() and load_btn.first.is_visible() and load_btn.first.is_enabled():
                         load_btn.first.click(timeout=5000)
                         page.wait_for_timeout(3500)
-                        add_log("Clicked Load batch.")
                     else:
-                        add_log(f"No batch ready; waiting {EMPTY_BATCH_WAIT_SEC}s...")
                         if stop_event.wait(EMPTY_BATCH_WAIT_SEC):
                             break
                     continue
@@ -274,28 +182,17 @@ def run_session_window() -> None:
                 with lock:
                     state["batch_number"] += 1
                     batch_no = state["batch_number"]
-                add_log(f"Batch {batch_no} opened: {page.url}")
 
-                idx = 0
-                while not stop_event.is_set() and time.monotonic() < session_deadline and idx < BATCH_SIZE:
+                answered = 0
+                while not stop_event.is_set() and time.monotonic() < session_deadline and answered < BATCH_SIZE:
                     yes_btns = page.get_by_role("button", name=re.compile(r"^Yes$", re.I))
-                    no_btns = page.get_by_role("button", name=re.compile(r"^No$", re.I))
-                    if not yes_btns.count() and not no_btns.count():
+                    if not yes_btns.count():
                         break
-
-                    choice = pick_decision(idx)
-                    idx += 1
-
-                    if choice == "yes" and yes_btns.count():
-                        target_yes = yes_btns.first
-                        target_yes.scroll_into_view_if_needed(timeout=5000)
-                        target_yes.click(timeout=5000)
-                        add_log(f"Batch {batch_no} Record {idx}: YES clicked")
-                        page.wait_for_timeout(ACTION_WAIT_MS)
-                    elif no_btns.count():
-                        perform_no_skip_other(page, batch_no, idx)
-                    else:
-                        break
+                    target_yes = yes_btns.first
+                    target_yes.scroll_into_view_if_needed(timeout=5000)
+                    target_yes.click(timeout=5000)
+                    answered += 1
+                    page.wait_for_timeout(ACTION_WAIT_MS)
 
                 if stop_event.is_set() or time.monotonic() >= session_deadline:
                     break
@@ -307,11 +204,11 @@ def run_session_window() -> None:
                 with lock:
                     state["consecutive_errors"] = 0
 
-                if stop_event.wait(4):
+                if stop_event.wait(3):
                     break
 
             if not stop_event.is_set() and time.monotonic() >= session_deadline:
-                add_log(f"Reached {SESSION_RESTART_MINUTES}m session window — restarting full browser session.")
+                add_log(f"Restarting browser session after {SESSION_RESTART_MINUTES}m")
         except Exception as exc:
             capture_failure_artifacts(page, f"batch_{state['batch_number']}")
             raise
@@ -326,7 +223,7 @@ def worker_loop() -> None:
         state["status"] = f"Running (restarts every {SESSION_RESTART_MINUTES}m)"
         state["consecutive_errors"] = 0
         state["last_error"] = ""
-    add_log("Cloud worker started.")
+    add_log("Worker started")
     try:
         while not stop_event.is_set():
             try:
@@ -336,21 +233,19 @@ def worker_loop() -> None:
                     state["consecutive_errors"] += 1
                     err_count = state["consecutive_errors"]
                     state["last_error"] = str(exc)
-                add_log(f"Session error ({err_count}/{MAX_CONSECUTIVE_ERRORS}): {exc}")
+                add_log(f"Error ({err_count}/{MAX_CONSECUTIVE_ERRORS}): {exc}")
 
                 if err_count >= MAX_CONSECUTIVE_ERRORS:
-                    add_log("Circuit breaker tripped: too many consecutive errors. Stopping worker.")
+                    add_log("Stopped after repeated errors")
                     break
 
                 backoff = min(120, 10 * (2 ** (err_count - 1)))
-                add_log(f"Backing off for {backoff}s before retry...")
                 if stop_event.wait(backoff):
                     break
                 continue
 
             if stop_event.is_set():
                 break
-            add_log("Restarting agent from Login in 5 seconds...")
             if stop_event.wait(5):
                 break
     finally:
@@ -358,7 +253,7 @@ def worker_loop() -> None:
             state["running"] = False
             state["desired_running"] = False
             state["status"] = "Stopped"
-        add_log("Cloud worker stopped.")
+        add_log("Worker stopped")
 
 
 def csrf_token() -> str:
@@ -449,5 +344,5 @@ def stop():
     if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
         return "Invalid CSRF token", 400
     stop_event.set()
-    add_log("Stop requested from dashboard.")
+    add_log("Stop requested")
     return redirect(url_for("index"))
