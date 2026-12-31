@@ -152,13 +152,43 @@ def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
     skip_btn.click(timeout=5000)
     page.wait_for_timeout(ACTION_WAIT_MS)
 
-    # Wait for the inline Skip Reason strip (noisy | silent | music | other) to appear
-    other_locator = page.locator("button, [role='button'], label").filter(
-        has_text=re.compile(r"^\s*other\s*$", re.I)
-    ).first
-    other_locator.wait_for(state="visible", timeout=10000)
-    other_locator.scroll_into_view_if_needed(timeout=5000)
-    other_locator.click(timeout=5000)
+    other_candidates = [
+        page.get_by_role("button", name=re.compile(r"other", re.I)),
+        page.get_by_role("radio", name=re.compile(r"other", re.I)),
+        page.get_by_role("option", name=re.compile(r"other", re.I)),
+        page.locator("label, [role='button'], span, div").filter(
+            has_text=re.compile(r"^\s*other\b", re.I)
+        ),
+    ]
+
+    clicked_other = False
+    for loc in other_candidates:
+        try:
+            target = loc.first
+            target.wait_for(state="visible", timeout=2500)
+            target.scroll_into_view_if_needed(timeout=3000)
+            target.click(timeout=4000)
+            clicked_other = True
+            break
+        except Exception:
+            continue
+
+    if not clicked_other:
+        selects = page.locator("select")
+        for i in range(selects.count()):
+            sel = selects.nth(i)
+            if sel.is_visible():
+                options = sel.locator("option").all_inner_texts()
+                match = next((o for o in options if re.search(r"other", o, re.I)), None)
+                if match:
+                    sel.select_option(label=match)
+                    clicked_other = True
+                    break
+
+    if not clicked_other:
+        add_log(f"Batch {batch_no} Record {idx}: NO -> Skip (no 'other' control visible; continuing)")
+        return
+
     page.wait_for_timeout(ACTION_WAIT_MS)
 
     # Optional reason input if the UI prompts for text after selecting "other"
@@ -171,6 +201,7 @@ def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
         if confirm.count() and confirm.is_visible():
             confirm.click(timeout=5000)
             page.wait_for_timeout(ACTION_WAIT_MS)
+
     add_log(f"Batch {batch_no} Record {idx}: NO -> Skip -> other completed")
 
 
