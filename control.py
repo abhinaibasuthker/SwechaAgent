@@ -38,7 +38,7 @@ SWECHA_PHONE = os.environ.get("SWECHA_PHONE", "")
 SWECHA_PASSWORD = os.environ.get("SWECHA_PASSWORD", "")
 
 TEST_MODE = os.environ.get("TEST_MODE", "true").lower() == "true"
-ALLOW_TEST_SUBMISSION = os.environ.get("ALLOW_TEST_SUBMISSION", "false").lower() == "true"
+ALLOW_TEST_SUBMISSION = os.environ.get("ALLOW_TEST_SUBMISSION", "true").lower() == "true"
 SESSION_RESTART_MINUTES = int(
     os.environ.get("SESSION_RESTART_MINUTES", os.environ.get("REPEAT_INTERVAL_MINUTES", "15"))
 )
@@ -53,6 +53,8 @@ DEFAULT_SKIP_REASON = os.environ.get(
     "Automated staging test: synthetic test decision; audio was not evaluated.",
 )
 ACTION_WAIT_MS = int(os.environ.get("ACTION_WAIT_MS", "900"))
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "5"))
+EMPTY_BATCH_WAIT_SEC = int(os.environ.get("EMPTY_BATCH_WAIT_SEC", "20"))
 MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "5"))
 ARTIFACT_DIR = Path(os.environ.get("ARTIFACT_DIR", "/tmp/swecha_artifacts"))
 
@@ -121,43 +123,16 @@ def capture_failure_artifacts(page, label: str) -> None:
         add_log(f"Artifact capture skipped: {diag_exc}")
 
 
-def find_visible_card(page):
-    """Return the first card/container that holds a visible Yes or No control, or None."""
-    card_selectors = [
-        "[data-testid*='record' i], [data-testid*='item' i], [class*='card' i], [class*='row' i]",
-    ]
-    for sel in card_selectors:
-        cards = page.locator(sel)
-        total = min(cards.count(), 25)
-        for i in range(total):
-            card = cards.nth(i)
-            has_yes = card.get_by_role("button", name=re.compile(r"^Yes$", re.I)).count() > 0
-            has_no = card.get_by_role("button", name=re.compile(r"^No$", re.I)).count() > 0
-            if has_yes or has_no:
-                return card
-    return None
-
-
-def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
-    scope = find_visible_card(page) or page
-
-    no_btn = scope.get_by_role("button", name=re.compile(r"^No$", re.I)).first
-    no_btn.scroll_into_view_if_needed(timeout=5000)
-    no_btn.click(timeout=5000)
-    add_log(f"Batch {batch_no} Record {idx}: NO clicked")
-    page.wait_for_timeout(ACTION_WAIT_MS)
-
-    # Dismiss any modal/dialog or look for Skip across the page (not just inside a narrow card scope)
+def click_skip_reason_other(page, batch_no: int, idx: int) -> None:
     skip_btn = page.get_by_role("button", name=re.compile(r"skip", re.I)).first
-    clicked_skip = False
-    try:
-        skip_btn.wait_for(state="visible", timeout=10000)
-        skip_btn.scroll_into_view_if_needed(timeout=5000)
-        skip_btn.click(timeout=5000)
-        clicked_skip = True
-        page.wait_for_timeout(ACTION_WAIT_MS)
-    except Exception:
-        add_log(f"Batch {batch_no} Record {idx}: Skip not visible after NO; checking reason strip")
+    if skip_btn.count():
+        try:
+            skip_btn.wait_for(state="visible", timeout=6000)
+            skip_btn.scroll_into_view_if_needed(timeout=4000)
+            skip_btn.click(timeout=5000)
+            page.wait_for_timeout(ACTION_WAIT_MS)
+        except Exception:
+            add_log(f"Batch {batch_no} Record {idx}: Skip button not clickable; checking reason strip")
 
     other_candidates = [
         page.get_by_role("button", name=re.compile(r"other", re.I)),
@@ -192,16 +167,8 @@ def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
                     clicked_other = True
                     break
 
-    if not clicked_other:
-        if clicked_skip:
-            add_log(f"Batch {batch_no} Record {idx}: NO -> Skip (no 'other' control visible; continuing)")
-        else:
-            add_log(f"Batch {batch_no} Record {idx}: NO only (no Skip or 'other' control; continuing)")
-        return
-
     page.wait_for_timeout(ACTION_WAIT_MS)
 
-    # Optional reason input if the UI prompts for text after selecting "other"
     reason_input = page.locator("textarea, input[placeholder*='reason' i]").first
     if reason_input.count() and reason_input.is_visible():
         reason_input.fill(DEFAULT_SKIP_REASON)
@@ -212,7 +179,37 @@ def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
             confirm.click(timeout=5000)
             page.wait_for_timeout(ACTION_WAIT_MS)
 
-    add_log(f"Batch {batch_no} Record {idx}: NO -> Skip -> other completed")
+    if clicked_other:
+        add_log(f"Batch {batch_no} Record {idx}: NO -> Skip -> other clicked")
+    else:
+        add_log(f"Batch {batch_no} Record {idx}: NO -> Skip (no 'other' control visible)")
+
+
+def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
+    no_btn = page.get_by_role("button", name=re.compile(r"^No$", re.I)).first
+    no_btn.scroll_into_view_if_needed(timeout=5000)
+    no_btn.click(timeout=5000)
+    page.wait_for_timeout(ACTION_WAIT_MS)
+    click_skip_reason_other(page, batch_no, idx)
+
+
+def submit_batch_if_ready(page, batch_no: int) -> bool:
+    if not ALLOW_TEST_SUBMISSION:
+        add_log(f"Batch {batch_no}: submission blocked (ALLOW_TEST_SUBMISSION=false).")
+        return False
+
+    submit_btn = page.get_by_role(
+        "button", name=re.compile(r"submit\s*all(\s*\(?\d+\)?)?", re.I)
+    ).first
+    if submit_btn.count() and submit_btn.is_visible() and submit_btn.is_enabled():
+        submit_btn.scroll_into_view_if_needed(timeout=5000)
+        submit_btn.click(timeout=5000)
+        add_log(f"Batch {batch_no}: clicked Submit all")
+        page.wait_for_timeout(2500)
+        return True
+
+    add_log(f"Batch {batch_no}: Submit all button not ready yet.")
+    return False
 
 
 def login_and_open_proofreading(page) -> None:
@@ -252,16 +249,27 @@ def run_session_window() -> None:
             while not stop_event.is_set() and time.monotonic() < session_deadline:
                 yes_initial = page.get_by_role("button", name=re.compile(r"^Yes$", re.I))
                 no_initial = page.get_by_role("button", name=re.compile(r"^No$", re.I))
+                submit_initial = page.get_by_role(
+                    "button", name=re.compile(r"submit\s*all(\s*\(?\d+\)?)?", re.I)
+                )
+
                 if not yes_initial.count() and not no_initial.count():
+                    if submit_initial.count() and submit_initial.first.is_enabled():
+                        with lock:
+                            batch_no = max(1, state["batch_number"])
+                        submit_batch_if_ready(page, batch_no)
+                        continue
+
                     load_btn = page.get_by_role("button", name=re.compile(r"^Load batch$", re.I))
-                    if load_btn.count() and load_btn.first.is_visible():
+                    if load_btn.count() and load_btn.first.is_visible() and load_btn.first.is_enabled():
                         load_btn.first.click(timeout=5000)
-                        page.wait_for_timeout(3000)
+                        page.wait_for_timeout(3500)
                         add_log("Clicked Load batch.")
                     else:
-                        if stop_event.wait(3):
+                        add_log(f"No batch ready; waiting {EMPTY_BATCH_WAIT_SEC}s...")
+                        if stop_event.wait(EMPTY_BATCH_WAIT_SEC):
                             break
-                        continue
+                    continue
 
                 with lock:
                     state["batch_number"] += 1
@@ -269,8 +277,7 @@ def run_session_window() -> None:
                 add_log(f"Batch {batch_no} opened: {page.url}")
 
                 idx = 0
-                max_steps_per_batch = 200
-                while not stop_event.is_set() and time.monotonic() < session_deadline and idx < max_steps_per_batch:
+                while not stop_event.is_set() and time.monotonic() < session_deadline and idx < BATCH_SIZE:
                     yes_btns = page.get_by_role("button", name=re.compile(r"^Yes$", re.I))
                     no_btns = page.get_by_role("button", name=re.compile(r"^No$", re.I))
                     if not yes_btns.count() and not no_btns.count():
@@ -283,7 +290,7 @@ def run_session_window() -> None:
                         target_yes = yes_btns.first
                         target_yes.scroll_into_view_if_needed(timeout=5000)
                         target_yes.click(timeout=5000)
-                        add_log(f"Record {idx}: YES clicked")
+                        add_log(f"Batch {batch_no} Record {idx}: YES clicked")
                         page.wait_for_timeout(ACTION_WAIT_MS)
                     elif no_btns.count():
                         perform_no_skip_other(page, batch_no, idx)
@@ -293,18 +300,15 @@ def run_session_window() -> None:
                 if stop_event.is_set() or time.monotonic() >= session_deadline:
                     break
 
-                if ALLOW_TEST_SUBMISSION:
-                    submit_btn = page.get_by_role("button", name=re.compile(r"^Submit all\s*\d*$", re.I))
-                    if submit_btn.count() and submit_btn.first.is_enabled():
-                        submit_btn.first.click(timeout=5000)
-                        add_log(f"Batch {batch_no}: clicked Submit all")
-                        page.wait_for_timeout(2000)
-                else:
-                    add_log("Batch finished; submission blocked (ALLOW_TEST_SUBMISSION=false).")
+                submitted = submit_batch_if_ready(page, batch_no)
+                if not submitted and not ALLOW_TEST_SUBMISSION:
                     break
 
                 with lock:
                     state["consecutive_errors"] = 0
+
+                if stop_event.wait(4):
+                    break
 
             if not stop_event.is_set() and time.monotonic() >= session_deadline:
                 add_log(f"Reached {SESSION_RESTART_MINUTES}m session window — restarting full browser session.")
@@ -345,9 +349,6 @@ def worker_loop() -> None:
                 continue
 
             if stop_event.is_set():
-                break
-            if not ALLOW_TEST_SUBMISSION:
-                add_log("Paused after batch because ALLOW_TEST_SUBMISSION=false.")
                 break
             add_log("Restarting agent from Login in 5 seconds...")
             if stop_event.wait(5):
