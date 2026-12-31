@@ -144,13 +144,20 @@ def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
     no_btn = scope.get_by_role("button", name=re.compile(r"^No$", re.I)).first
     no_btn.scroll_into_view_if_needed(timeout=5000)
     no_btn.click(timeout=5000)
+    add_log(f"Batch {batch_no} Record {idx}: NO clicked")
     page.wait_for_timeout(ACTION_WAIT_MS)
 
-    skip_btn = page.get_by_role("button", name=re.compile(r"^Skip$", re.I)).first
-    skip_btn.wait_for(state="visible", timeout=10000)
-    skip_btn.scroll_into_view_if_needed(timeout=5000)
-    skip_btn.click(timeout=5000)
-    page.wait_for_timeout(ACTION_WAIT_MS)
+    # Dismiss any modal/dialog or look for Skip across the page (not just inside a narrow card scope)
+    skip_btn = page.get_by_role("button", name=re.compile(r"skip", re.I)).first
+    clicked_skip = False
+    try:
+        skip_btn.wait_for(state="visible", timeout=10000)
+        skip_btn.scroll_into_view_if_needed(timeout=5000)
+        skip_btn.click(timeout=5000)
+        clicked_skip = True
+        page.wait_for_timeout(ACTION_WAIT_MS)
+    except Exception:
+        add_log(f"Batch {batch_no} Record {idx}: Skip not visible after NO; checking reason strip")
 
     other_candidates = [
         page.get_by_role("button", name=re.compile(r"other", re.I)),
@@ -186,7 +193,10 @@ def perform_no_skip_other(page, batch_no: int, idx: int) -> None:
                     break
 
     if not clicked_other:
-        add_log(f"Batch {batch_no} Record {idx}: NO -> Skip (no 'other' control visible; continuing)")
+        if clicked_skip:
+            add_log(f"Batch {batch_no} Record {idx}: NO -> Skip (no 'other' control visible; continuing)")
+        else:
+            add_log(f"Batch {batch_no} Record {idx}: NO only (no Skip or 'other' control; continuing)")
         return
 
     page.wait_for_timeout(ACTION_WAIT_MS)
