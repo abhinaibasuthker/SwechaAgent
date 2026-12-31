@@ -149,36 +149,57 @@ def run_session_window() -> None:
         raise RuntimeError("Set SWECHA_PHONE and SWECHA_PASSWORD in Railway Variables.")
 
     session_deadline = time.monotonic() + max(60, SESSION_RESTART_MINUTES * 60)
+    last_submitted_batch = 0
+    idle_cycles = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
+        page.on("console", lambda msg: add_log(f"Console {msg.type}: {msg.text}") if msg.type == "error" else None)
+        page.on("pageerror", lambda err: add_log(f"PageError: {err}"))
+
         try:
             login_and_open_proofreading(page)
 
             while not stop_event.is_set() and time.monotonic() < session_deadline:
+                check_allowed_url(page.url)
+
                 yes_initial = page.get_by_role("button", name=re.compile(r"^Yes$", re.I))
                 submit_initial = page.get_by_role(
                     "button", name=re.compile(r"submit\s*all(\s*\(?\d+\)?)?", re.I)
                 )
 
                 if not yes_initial.count():
-                    if submit_initial.count() and submit_initial.first.is_enabled():
+                    if submit_initial.count() and submit_initial.first.is_visible() and submit_initial.first.is_enabled():
                         with lock:
                             batch_no = max(1, state["batch_number"])
-                        submit_batch_if_ready(page, batch_no)
-                        continue
+                        if batch_no != last_submitted_batch:
+                            if submit_batch_if_ready(page, batch_no):
+                                last_submitted_batch = batch_no
+                                idle_cycles = 0
+                                page.wait_for_timeout(2000)
+                                continue
 
                     load_btn = page.get_by_role("button", name=re.compile(r"^Load batch$", re.I))
                     if load_btn.count() and load_btn.first.is_visible() and load_btn.first.is_enabled():
+                        add_log("Clicking Load batch")
                         load_btn.first.click(timeout=5000)
                         page.wait_for_timeout(3500)
+                        idle_cycles = 0
                     else:
+                        idle_cycles += 1
+                        add_log(
+                            f"No Yes/Load batch controls at {page.url} "
+                            f"(idle {idle_cycles}); waiting {EMPTY_BATCH_WAIT_SEC}s"
+                        )
+                        if idle_cycles >= 3:
+                            capture_failure_artifacts(page, f"idle_{state['batch_number']}")
                         if stop_event.wait(EMPTY_BATCH_WAIT_SEC):
                             break
                     continue
 
+                idle_cycles = 0
                 with lock:
                     state["batch_number"] += 1
                     batch_no = state["batch_number"]
@@ -198,7 +219,9 @@ def run_session_window() -> None:
                     break
 
                 submitted = submit_batch_if_ready(page, batch_no)
-                if not submitted and not ALLOW_TEST_SUBMISSION:
+                if submitted:
+                    last_submitted_batch = batch_no
+                elif not ALLOW_TEST_SUBMISSION:
                     break
 
                 with lock:
@@ -210,6 +233,7 @@ def run_session_window() -> None:
             if not stop_event.is_set() and time.monotonic() >= session_deadline:
                 add_log(f"Restarting browser session after {SESSION_RESTART_MINUTES}m")
         except Exception as exc:
+            add_log(f"Session exception at {page.url}: {exc}")
             capture_failure_artifacts(page, f"batch_{state['batch_number']}")
             raise
         finally:
